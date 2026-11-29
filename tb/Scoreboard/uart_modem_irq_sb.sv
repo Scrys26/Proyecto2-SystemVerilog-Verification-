@@ -25,6 +25,19 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   // El modelo serie aun no predice el timeout en cada ciclo.
   // Solo hacemos comparaciones completas si llega esa fuente real.
   bit timeout_source_valid;
+
+  // El modo nuevo es opcional hasta validarlo en Red Hat.
+  // Por defecto se conserva el predictor de modem que ya paso MSI.
+  bit irq_pred_cont;
+  bit full_sources_stable;
+  bit [15:0] dl_shadow;
+  realtime last_clk_time;
+  realtime clk_period;
+  realtime last_thr_write_time;
+  realtime last_bus_access_time;
+  int unsigned full_iir_checks;
+  int unsigned full_int_checks;
+  int unsigned full_iir_skips;
   bit irq_compare_ready;
   bit warned_partial_sources;
   int unsigned iir_modem_checks;
@@ -101,6 +114,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     msr_model = uart_msr_model::type_id::create("msr_model");
     irq_model = uart_int_model::type_id::create("irq_model");
     cov = uart_modem_irq_cov::type_id::create("cov");
+    irq_pred_cont = $test$plusargs("IRQ_PRED_CONT");
+    if (irq_pred_cont)
+      `uvm_info("IRQ_PRED", "Predictor continuo experimental activado", UVM_LOW)
 
     if (!uvm_config_db#(virtual wishB_if)::get(
           this, "", "vif", wb_vif))
@@ -121,10 +137,101 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       `uvm_fatal("IRQ_SB", "Falta conectar ser_sb.model desde uart_env")
   endfunction
 
-  // Sin prediccion de timeout ni de THRE exacta, solo es seguro
-  // comparar cuando IER[2:0] es cero (modo de interrupcion de modem).
+  // Sin el plusarg mantenemos la comprobacion MSI ya validada.
+  // En el modo nuevo comparamos solo fuera de las ventanas de cambio.
   function bit can_check_irq();
-    return timeout_source_valid || (ier_shadow[2:0] == 3'b000);
+    if (ier_shadow[2:0] == 3'b000)
+      return 1;
+    return timeout_source_valid && full_sources_stable;
+  endfunction
+
+  // Cantidad de pulsos de baud del temporizador de RX (4 caracteres).
+  // Los valores vienen de la tabla del receptor UART.
+  function int unsigned timeout_ticks();
+    case (lcr_shadow[3:0])
+      4'h0: return 448;
+      4'h4: return 480;
+      4'h1, 4'h8: return 512;
+      4'hC: return 544;
+      4'h2, 4'h5, 4'h9: return 576;
+      4'h3, 4'h6, 4'hA, 4'hD: return 640;
+      4'h7, 4'hB, 4'hE: return 704;
+      4'hF: return 768;
+    endcase
+    return 640;
+  endfunction
+
+  // Duracion del bloqueo de THRE despues de escribir un byte.
+  function int unsigned thre_block_ticks();
+    case (lcr_shadow[3:0])
+      4'h0: return 96;
+      4'h4: return 104;
+      4'h1, 4'h8: return 112;
+      4'hC: return 120;
+      4'h2, 4'h5, 4'h9: return 128;
+      4'h3, 4'h6, 4'hA, 4'hD: return 144;
+      4'h7, 4'hB, 4'hE: return 160;
+      4'hF: return 176;
+    endcase
+    return 160;
+  endfunction
+
+  // Las fuentes se obtienen del modelo serie y del tiempo del bus.
+  // No leemos rf_count, counter_t ni los flags internos del DUT.
+  function void predict_timed_sources(
+    output bit [7:0] exp_lsr,
+    output int unsigned exp_rx_count,
+    output bit exp_timeout,
+    output bit stable
+  );
+    realtime age_rx;
+    realtime age_tx;
+    realtime timeout_time;
+    realtime thre_time;
+    realtime margin;
+
+    exp_lsr = serie_model.lsr_expected();
+    exp_rx_count = serie_model.rx_level();
+    exp_timeout = 0;
+    stable = 0;
+
+    if (clk_period <= 0.0 || dl_shadow == 0)
+      return;
+
+    age_rx = $realtime - serie_model.last_rx_change;
+    age_tx = $realtime - last_thr_write_time;
+    timeout_time = timeout_ticks() * (1.0 * dl_shadow) * clk_period;
+    thre_time = thre_block_ticks() * (1.0 * dl_shadow) * clk_period;
+    margin = 10.0 * clk_period;
+
+    // LSR[5] del modelo serie no incluye el bloqueo temporal del RTL.
+    // Solo permitimos THRE cuando ese bloqueo ya termino.
+    if (last_thr_write_time != 0.0 && age_tx < thre_time)
+      exp_lsr[5] = 0;
+
+    if (exp_rx_count != 0 && age_rx >= timeout_time)
+      exp_timeout = 1;
+
+    // No comparamos alrededor de cambios de fuente. El RTL registra
+    // las causas y el IIR con varios flancos de diferencia.
+    stable = 1;
+    if (($realtime - last_bus_access_time) < margin)
+      stable = 0;
+    if (serie_model.last_rx_change != 0.0 && age_rx < margin)
+      stable = 0;
+    if (exp_rx_count != 0 &&
+        age_rx + margin >= timeout_time &&
+        age_rx <= timeout_time + margin)
+      stable = 0;
+    if (last_thr_write_time != 0.0 &&
+        age_tx + margin >= thre_time &&
+        age_tx <= thre_time + margin)
+      stable = 0;
+
+    // Si hay una trama fuera de tolerancia, sus bits de error no son
+    // predecibles y el modelo serie ya la marca como desconocida.
+    if (serie_model.err_unknown && ier_shadow[2])
+      stable = 0;
   endfunction
 
   function void reset_models();
@@ -135,6 +242,12 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     ier_shadow = 4'h0;
     mcr_shadow = 5'h00;
     fcr_tl = 2'b11;
+    dl_shadow = 0;
+    last_clk_time = 0.0;
+    clk_period = 0.0;
+    last_thr_write_time = 0.0;
+    last_bus_access_time = 0.0;
+    full_sources_stable = 0;
 
     cov.reset_tracking();
 
@@ -245,6 +358,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   );
     case (addr)
 
+      0: if (lcr_shadow[7])
+           dl_shadow[7:0] = value;
+
       1: begin
         if (!lcr_shadow[7]) begin
           ier_shadow = value[3:0];
@@ -259,6 +375,8 @@ class uart_modem_irq_sb extends uvm_scoreboard;
               ier_shadow
             );
         end
+        else
+          dl_shadow[15:8] = value;
       end
 
       2: begin
@@ -302,27 +420,45 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     forever begin
       @(wb_vif.monitor_cb);
 
+      if (last_clk_time != 0.0)
+        clk_period = $realtime - last_clk_time;
+      last_clk_time = $realtime;
+
       if (wb_vif.monitor_cb.rst !== 1'b0) begin
         reset_models();
         continue;
       end
 
-      // Leemos el estado esperado que ya mantiene el modelo serie.
-      // Timeout=0 es solo un valor de relleno cuando IER[0]=0;
-      // no se utiliza para validar interrupciones de RX.
+      // El modo normal conserva las fuentes que ya validamos para MSI.
+      // El modo nuevo calcula las fuentes de RX y THRE desde el modelo.
       if (!sources_ready) begin
-        provide_irq_sources(
-          serie_model.lsr_expected(),
-          serie_model.rx_level(),
-          1'b0,
-          1'b0
-        );
+        if (irq_pred_cont) begin
+          bit [7:0] calc_lsr;
+          int unsigned calc_rx;
+          bit calc_to;
+          bit calc_valid;
+
+          predict_timed_sources(calc_lsr, calc_rx, calc_to, calc_valid);
+          full_sources_stable = calc_valid;
+          provide_irq_sources(calc_lsr, calc_rx, calc_to, 1'b1);
+        end
+        else begin
+          provide_irq_sources(
+            serie_model.lsr_expected(),
+            serie_model.rx_level(),
+            1'b0,
+            1'b0
+          );
+        end
       end
 
-      // Revisamos int_o con el valor del ciclo anterior.
-      // Los modos RX, THRE y RLS se omiten hasta tener fuentes exactas.
-      if (irq_prediction_valid && irq_compare_ready) begin
+      // Revisamos int_o con la prediccion registrada previamente.
+      // En el modo nuevo omitimos los flancos cercanos a cambios.
+      if (irq_prediction_valid && irq_compare_ready &&
+          (!irq_pred_cont || ier_shadow[2:0] == 0 || full_sources_stable)) begin
         int_checks++;
+        if (irq_pred_cont && ier_shadow[2:0] != 0)
+          full_int_checks++;
         if (ier_shadow == 4'b1000) begin
           int_modem_checks++;
           if (irq_model.predict_int_o())
@@ -337,9 +473,11 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
           `uvm_error("INT_SB",
             $sformatf(
-              "int_o=%b esperado=%b",
+              "int_o=%b esperado=%b IER=%b LSR=%02h RX=%0d TO=%b pendientes=%b",
               int_vif.mon_cb.int_o,
-              irq_model.predict_int_o()
+              irq_model.predict_int_o(), ier_shadow,
+              next_lsr, next_rx_count, next_timeout,
+              irq_model.pending_mask()
             ))
         end
       end
@@ -453,6 +591,13 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       end
 
       // Actualizamos las causas de interrupcion.
+      // Registramos las operaciones para calcular fuentes temporales.
+      if (access_now && decoded) begin
+        last_bus_access_time = $realtime;
+        if (write_thr)
+          last_thr_write_time = $realtime;
+      end
+
       if (irq_history_ok &&
           sources_ready &&
           msr_valid &&
@@ -478,7 +623,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         irq_prediction_valid = 1;
         irq_compare_ready = can_check_irq();
 
-        if (!irq_compare_ready && !warned_partial_sources) begin
+        if (!irq_compare_ready && !warned_partial_sources && !irq_pred_cont) begin
           `uvm_warning("IRQ_SB",
             "Timeout/THRE/RLS aun sin fuentes exactas; solo se comparara IRQ de modem")
           warned_partial_sources = 1;
@@ -635,9 +780,13 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
       if (!rd.valid) begin
         iir_skipped++;
+        if (irq_pred_cont && rd.ier_at_read[2:0] != 0)
+          full_iir_skips++;
       end
       else begin
         iir_checks++;
+        if (irq_pred_cont && rd.ier_at_read[2:0] != 0)
+          full_iir_checks++;
         if (rd.ier_at_read == 4'b1000) begin
           iir_modem_checks++;
           if (rd.expected[3:0] == 4'h0)
@@ -649,9 +798,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
           `uvm_error("IIR_SB",
             $sformatf(
-              "IIR leido=%02h esperado=%02h",
-              value,
-              rd.expected
+              "IIR leido=%02h esperado=%02h IER=%b LSR=%02h RX=%0d TO=%b",
+              value, rd.expected, rd.ier_at_read,
+              next_lsr, next_rx_count, next_timeout
             ))
         end
       end
@@ -723,6 +872,12 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       iir_modem_checks, iir_modem_pending_checks,
       int_modem_checks, int_modem_high_checks
     ), UVM_LOW)
+
+    if (irq_pred_cont)
+      `uvm_info("IRQ_PRED", $sformatf(
+        "Continuo RX/THRE/RLS: IIR checks=%0d, omitidas=%0d, int_o checks=%0d (solo muestras estables)",
+        full_iir_checks, full_iir_skips, full_int_checks
+      ), UVM_LOW)
 
     if (msr_checks == 0)
       `uvm_warning("MODEM_IRQ_SB",
