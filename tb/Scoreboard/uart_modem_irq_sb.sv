@@ -18,6 +18,20 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   uart_int_model irq_model;
   uart_modem_irq_cov cov;
 
+  // Modelo serie compartido con el scoreboard de Diego.
+  // El ambiente asigna esta referencia; no creamos un segundo modelo.
+  uart_serie_model serie_model;
+
+  // El modelo serie aun no predice el timeout en cada ciclo.
+  // Solo hacemos comparaciones completas si llega esa fuente real.
+  bit timeout_source_valid;
+  bit irq_compare_ready;
+  bit warned_partial_sources;
+  int unsigned iir_modem_checks;
+  int unsigned iir_modem_pending_checks;
+  int unsigned int_modem_checks;
+  int unsigned int_modem_high_checks;
+
   bit [7:0] lcr_shadow;
   bit [3:0] ier_shadow;
   bit [4:0] mcr_shadow;
@@ -101,6 +115,18 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       `uvm_fatal("MODEM_SB", "No se encontro int_if")
   endfunction
 
+  function void start_of_simulation_phase(uvm_phase phase);
+    super.start_of_simulation_phase(phase);
+    if (serie_model == null)
+      `uvm_fatal("IRQ_SB", "Falta conectar ser_sb.model desde uart_env")
+  endfunction
+
+  // Sin prediccion de timeout ni de THRE exacta, solo es seguro
+  // comparar cuando IER[2:0] es cero (modo de interrupcion de modem).
+  function bit can_check_irq();
+    return timeout_source_valid || (ier_shadow[2:0] == 3'b000);
+  endfunction
+
   function void reset_models();
     msr_model.reset_model();
     irq_model.reset_model();
@@ -116,6 +142,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     irq_history_ok = 1;
     irq_prediction_valid = 0;
     warned_sources = 0;
+    timeout_source_valid = 0;
+    irq_compare_ready = 0;
+    warned_partial_sources = 0;
 
     wb_qualified_prev = 0;
     lsr_read_prev = 0;
@@ -149,7 +178,8 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   function void provide_irq_sources(
     input logic [7:0] lsr_expected,
     input int unsigned rx_count_expected,
-    input logic timeout_expected
+    input logic timeout_expected,
+    input bit timeout_valid = 1'b1
   );
     if (sources_ready) begin
       irq_history_ok = 0;
@@ -162,6 +192,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     next_lsr = lsr_expected;
     next_rx_count = rx_count_expected;
     next_timeout = timeout_expected;
+    timeout_source_valid = timeout_valid;
 
     sources_ready = 1;
   endfunction
@@ -218,6 +249,8 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         if (!lcr_shadow[7]) begin
           ier_shadow = value[3:0];
           irq_model.set_ier(ier_shadow);
+          // Recalculamos la validez desde el siguiente ciclo.
+          irq_compare_ready = 0;
 
           // Tomamos cobertura con el nuevo valor de IER.
           if (!$isunknown(int_vif.mon_cb.int_o))
@@ -274,9 +307,27 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         continue;
       end
 
+      // Leemos el estado esperado que ya mantiene el modelo serie.
+      // Timeout=0 es solo un valor de relleno cuando IER[0]=0;
+      // no se utiliza para validar interrupciones de RX.
+      if (!sources_ready) begin
+        provide_irq_sources(
+          serie_model.lsr_expected(),
+          serie_model.rx_level(),
+          1'b0,
+          1'b0
+        );
+      end
+
       // Revisamos int_o con el valor del ciclo anterior.
-      if (irq_prediction_valid) begin
+      // Los modos RX, THRE y RLS se omiten hasta tener fuentes exactas.
+      if (irq_prediction_valid && irq_compare_ready) begin
         int_checks++;
+        if (ier_shadow == 4'b1000) begin
+          int_modem_checks++;
+          if (irq_model.predict_int_o())
+            int_modem_high_checks++;
+        end
 
         if ($isunknown(int_vif.mon_cb.int_o) ||
             int_vif.mon_cb.int_o !==
@@ -390,7 +441,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
         if (addr == 2) begin
           rd.expected = irq_model.predict_iir_byte();
-          rd.valid = irq_prediction_valid;
+          rd.valid = irq_prediction_valid && irq_compare_ready;
         end
 
         if (addr == 6) begin
@@ -425,10 +476,18 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
         irq_cycles++;
         irq_prediction_valid = 1;
+        irq_compare_ready = can_check_irq();
+
+        if (!irq_compare_ready && !warned_partial_sources) begin
+          `uvm_warning("IRQ_SB",
+            "Timeout/THRE/RLS aun sin fuentes exactas; solo se comparara IRQ de modem")
+          warned_partial_sources = 1;
+        end
       end
       else begin
         irq_history_ok = 0;
         irq_prediction_valid = 0;
+        irq_compare_ready = 0;
 
         if (!warned_sources) begin
           `uvm_warning("IRQ_SB",
@@ -438,6 +497,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       end
 
       sources_ready = 0;
+      timeout_source_valid = 0;
 
       // MSR sigue funcionando aunque falte el modelo serie.
       if (msr_valid)
@@ -578,6 +638,11 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       end
       else begin
         iir_checks++;
+        if (rd.ier_at_read == 4'b1000) begin
+          iir_modem_checks++;
+          if (rd.expected[3:0] == 4'h0)
+            iir_modem_pending_checks++;
+        end
 
         if (value !== rd.expected) begin
           iir_errors++;
@@ -652,6 +717,12 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         irq_events
       ),
       UVM_LOW)
+
+    `uvm_info("IRQ_SB", $sformatf(
+      "Modo solo modem: IIR checks=%0d IIR modem pendientes=%0d int_o checks=%0d int_o=1 esperados=%0d",
+      iir_modem_checks, iir_modem_pending_checks,
+      int_modem_checks, int_modem_high_checks
+    ), UVM_LOW)
 
     if (msr_checks == 0)
       `uvm_warning("MODEM_IRQ_SB",

@@ -90,6 +90,9 @@ class uart_env extends uvm_env;
     // Scoreboard serie: usa el adaptador y el espejo del RAL para saber si un acceso es THR o RBR.
     ser_sb.adapter = ral.adapter;
     ser_sb.regs    = ral.regs;
+
+    // Compartimos el modelo serie, sin duplicar su estado.
+    modem_irq_sb.serie_model = ser_sb.model;
     wb_agt.wishB_ap.connect(ser_sb.wb_imp);
     serie_agt.serie_tx_ap.connect(ser_sb.stx_imp);
     serie_agt.serie_rx_ap.connect(ser_sb.srx_imp);
