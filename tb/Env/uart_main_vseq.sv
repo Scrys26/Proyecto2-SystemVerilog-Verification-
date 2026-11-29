@@ -31,6 +31,12 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
   int unsigned cti_rbr_reads;
   int unsigned cti_errors;
 
+  int unsigned rls_iir_checks;
+  int unsigned rls_irq_checks;
+  int unsigned rls_lsr_checks;
+  int unsigned rls_rbr_reads;
+  int unsigned rls_errors;
+
   function new(string name = "uart_main_vseq");
     super.new(name);
     bus_guard = new(1);
@@ -161,6 +167,17 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
         rda_directed_test(fcr);
         cti_directed_test(fcr);
       end
+    end
+
+    // Probamos los errores de recepcion con IER[2] como unica fuente.
+    if (ier[3:0] == 4'b0100) begin
+      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+          lcr[6] || mcr[4]) begin
+        `uvm_warning("RLS_TEST",
+          "RLS omitido: requiere DL=1..32, sin break TX y sin loopback")
+      end
+      else
+        rls_directed_test(fcr, lcr);
     end
 
     traffic_done = 0;
@@ -718,6 +735,225 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
       "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
       cti_iir_checks, cti_irq_checks, cti_lsr_checks,
       cti_rbr_reads, cti_errors), UVM_LOW)
+  endtask
+
+
+  // RLS tiene prioridad sobre otras fuentes y se limpia leyendo LSR.
+  task rls_check_iir(string step_name, bit [7:0] expected_value);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.IIR.read(st, value, .parent(this));
+    rls_iir_checks++;
+
+    if (st != UVM_IS_OK || value[7:0] !== expected_value) begin
+      rls_errors++;
+      `uvm_error("RLS_TEST", $sformatf(
+        "%s: IIR=%02h, esperado=%02h, status=%s",
+        step_name, value[7:0], expected_value, st.name()))
+    end
+    else
+      `uvm_info("RLS_TEST", $sformatf(
+        "%s: IIR=%02h correcto", step_name, value[7:0]), UVM_LOW)
+  endtask
+
+  task rls_check_irq(string step_name, bit expected_level);
+    rls_irq_checks++;
+
+    if (irq_vif.mon_cb.int_o !== expected_level) begin
+      rls_errors++;
+      `uvm_error("RLS_TEST", $sformatf(
+        "%s: int_o=%b, esperado=%b",
+        step_name, irq_vif.mon_cb.int_o, expected_level))
+    end
+    else
+      `uvm_info("RLS_TEST", $sformatf(
+        "%s: int_o=%b correcto", step_name, expected_level), UVM_LOW)
+  endtask
+
+  // LSR[4:2] son break, framing y paridad. Leer LSR limpia esos bits.
+  task rls_check_lsr_error(string step_name, bit [2:0] expected_errors);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.LSR.read(st, value, .parent(this));
+    rls_lsr_checks++;
+
+    if (st != UVM_IS_OK || value[4:2] !== expected_errors ||
+        value[0] !== 1'b1 || value[7] !== 1'b1) begin
+      rls_errors++;
+      `uvm_error("RLS_TEST", $sformatf(
+        "%s: LSR=%02h, esperado DR=1 ERR[4:2]=%03b FIFO_ERR=1",
+        step_name, value[7:0], expected_errors))
+    end
+    else
+      `uvm_info("RLS_TEST", $sformatf(
+        "%s: LSR=%02h correcto", step_name, value[7:0]), UVM_LOW)
+  endtask
+
+  task rls_check_fifo_empty(string step_name);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.LSR.read(st, value, .parent(this));
+    rls_lsr_checks++;
+
+    if (st != UVM_IS_OK || value[4:0] !== 5'b00000) begin
+      rls_errors++;
+      `uvm_error("RLS_TEST", $sformatf(
+        "%s: LSR=%02h, esperado DR/OE/PE/FE/BI=0",
+        step_name, value[7:0]))
+    end
+  endtask
+
+  task rls_read_byte();
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.RBR.read(st, value, .parent(this));
+    rls_rbr_reads++;
+    if (st != UVM_IS_OK) begin
+      rls_errors++;
+      `uvm_error("RLS_TEST", "Fallo la lectura de RBR")
+    end
+  endtask
+
+  // No leemos LSR mientras esperamos: esa lectura reconoceria RLS.
+  task rls_wait_pending(string step_name);
+    bit found;
+
+    found = 0;
+    for (int unsigned i = 0; i < 7 * 12 * 16 * 8; i++) begin
+      @(wb_vif.monitor_cb);
+      if (irq_vif.mon_cb.int_o === 1'b1) begin
+        found = 1;
+        break;
+      end
+    end
+
+    if (!found) begin
+      rls_errors++;
+      `uvm_error("RLS_TEST", $sformatf(
+        "%s: int_o no subio por RLS dentro del limite", step_name))
+    end
+  endtask
+
+  // Envia un caracter con un error elegido usando la secuencia de Diego.
+  task rls_run_case(string case_name, bit [7:0] test_lcr,
+                    serie_err_e error_kind, bit [2:0] expected_lsr_errors);
+    config_serie s;
+    s = cfg.ser_cfg;
+
+    s.ser_parity_err_pct = (error_kind == SER_PARITY_ERR) ? 100 : 0;
+    s.ser_frame_err_pct  = (error_kind == SER_FRAME_ERR) ? 100 : 0;
+    s.ser_break_pct      = (error_kind == SER_BREAK) ? 100 : 0;
+
+    // Usamos 8E1 para paridad y 8N1 para trama y break.
+    write_reg(ral.regs.LCR, test_lcr);
+    write_reg(ral.regs.FCR, 8'h47);
+    repeat (16) @(wb_vif.monitor_cb);
+
+    rls_check_irq({case_name, " antes de RX"}, 1'b0);
+    rls_check_iir({case_name, " antes de RX"}, 8'hC1);
+
+    rda_send_byte();
+    rls_wait_pending(case_name);
+    repeat (12) @(wb_vif.monitor_cb);
+
+    rls_check_irq({case_name, " pendiente"}, 1'b1);
+    rls_check_iir({case_name, " pendiente"}, 8'hC6);
+
+    // A diferencia de THRE, leer IIR no reconoce RLS.
+    repeat (8) @(wb_vif.monitor_cb);
+    rls_check_irq({case_name, " IIR no limpia"}, 1'b1);
+    rls_check_iir({case_name, " sigue pendiente"}, 8'hC6);
+
+    // La primera lectura de LSR debe mostrar el error y reconocer RLS.
+    rls_check_lsr_error(case_name, expected_lsr_errors);
+    repeat (12) @(wb_vif.monitor_cb);
+    rls_check_irq({case_name, " LSR limpia"}, 1'b0);
+    rls_check_iir({case_name, " despues de LSR"}, 8'hC1);
+
+    // El dato aun esta en la FIFO: hay que leer RBR para vaciarla.
+    rls_read_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    rls_check_fifo_empty({case_name, " FIFO vacia"});
+    rls_check_irq({case_name, " fin"}, 1'b0);
+    rls_check_iir({case_name, " fin"}, 8'hC1);
+  endtask
+
+  task rls_directed_test(bit [7:0] original_fcr, bit [7:0] original_lcr);
+    config_serie s;
+    int unsigned old_payload_max;
+    int unsigned old_payload_tail;
+    int unsigned old_delay_max;
+    int unsigned old_delay_tail;
+    int unsigned old_parity_err;
+    int unsigned old_frame_err;
+    int unsigned old_break;
+    int unsigned old_glitch;
+    int unsigned old_baud_out;
+    uvm_status_e st;
+
+    s = cfg.ser_cfg;
+    rls_iir_checks = 0;
+    rls_irq_checks = 0;
+    rls_lsr_checks = 0;
+    rls_rbr_reads = 0;
+    rls_errors = 0;
+
+    `uvm_info("RLS_TEST", "Inicia prueba dirigida RLS: paridad, trama y break", UVM_LOW)
+
+    old_payload_max  = s.ser_payload_max;
+    old_payload_tail = s.ser_payload_tail_pct;
+    old_delay_max    = s.ser_delay_max;
+    old_delay_tail   = s.ser_delay_tail_pct;
+    old_parity_err   = s.ser_parity_err_pct;
+    old_frame_err    = s.ser_frame_err_pct;
+    old_break        = s.ser_break_pct;
+    old_glitch       = s.ser_glitch_pct;
+    old_baud_out     = s.ser_baud_out_pct;
+
+    s.ser_payload_max      = 1;
+    s.ser_payload_tail_pct = 0;
+    s.ser_delay_max        = 0;
+    s.ser_delay_tail_pct   = 0;
+    s.ser_parity_err_pct   = 0;
+    s.ser_frame_err_pct    = 0;
+    s.ser_break_pct        = 0;
+    s.ser_glitch_pct       = 0;
+    s.ser_baud_out_pct     = 0;
+
+    // Un divisor un poco mayor evita errores por redondeo del tiempo de bit.
+    ral.write_dl(16'd8, st, this);
+    if (st != UVM_IS_OK)
+      `uvm_fatal("RLS_TEST", "No se pudo poner DL=8")
+
+    rls_run_case("Paridad", 8'h1B, SER_PARITY_ERR, 3'b001);
+    rls_run_case("Trama",   8'h03, SER_FRAME_ERR,  3'b010);
+    rls_run_case("Break",   8'h03, SER_BREAK,      3'b100);
+
+    // Restauramos todo antes de ejecutar el trafico habitual.
+    s.ser_payload_max      = old_payload_max;
+    s.ser_payload_tail_pct = old_payload_tail;
+    s.ser_delay_max        = old_delay_max;
+    s.ser_delay_tail_pct   = old_delay_tail;
+    s.ser_parity_err_pct   = old_parity_err;
+    s.ser_frame_err_pct    = old_frame_err;
+    s.ser_break_pct        = old_break;
+    s.ser_glitch_pct       = old_glitch;
+    s.ser_baud_out_pct     = old_baud_out;
+
+    ral.write_dl(cfg.ser_cfg.dl, st, this);
+    if (st != UVM_IS_OK)
+      `uvm_fatal("RLS_TEST", "No se pudo restaurar DL")
+    write_reg(ral.regs.LCR, original_lcr);
+    write_reg(ral.regs.FCR, original_fcr);
+
+    `uvm_info("RLS_TEST", $sformatf(
+      "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
+      rls_iir_checks, rls_irq_checks, rls_lsr_checks,
+      rls_rbr_reads, rls_errors), UVM_LOW)
   endtask
 
   task tx_thread();
