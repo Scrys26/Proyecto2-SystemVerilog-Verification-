@@ -43,6 +43,14 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
   int unsigned prio_rbr_reads;
   int unsigned prio_errors;
 
+  int unsigned pa_iir_checks;
+  int unsigned pa_irq_checks;
+  int unsigned pa_lsr_checks;
+  int unsigned pa_rbr_reads;
+  int unsigned pa_msr_reads;
+  int unsigned pa_errors;
+  int unsigned pa_cases_ok;
+
   function new(string name = "uart_main_vseq");
     super.new(name);
     bus_guard = new(1);
@@ -149,6 +157,15 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
 
     write_reg(ral.regs.IER, ier);
     write_reg(ral.regs.MCR, mcr);
+
+    // Ejecuta todas las prioridades en una sola corrida opcional.
+    // No afecta el comportamiento normal de uart_base_test.
+    if ($test$plusargs("PRIO_ALL")) begin
+      if (mcr[4] || lcr[6])
+        `uvm_fatal("PRIO_ALL", "Usar sin loopback MCR ni break TX")
+      prio_all_test(fcr, lcr, ier);
+      return;
+    end
 
     // Esta prueba dirigida corre antes de iniciar los hilos de trafico.
     // Solo se activa cuando THRE es la unica fuente habilitada.
@@ -1143,6 +1160,322 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
       "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
       prio_iir_checks, prio_irq_checks, prio_lsr_checks,
       prio_rbr_reads, prio_errors), UVM_LOW)
+  endtask
+
+
+  // La suite usa solo IIR, int_o y lecturas de registros visibles.
+  // Cada escenario comienza con la FIFO y las fuentes pendientes limpias.
+  task pa_check_iir(string what, bit [7:0] expected);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+    ral.regs.IIR.read(st, value, .parent(this));
+    pa_iir_checks++;
+    if (st != UVM_IS_OK || value[7:0] !== expected) begin
+      pa_errors++;
+      `uvm_error("PRIO_ALL", $sformatf(
+        "%s: IIR=%02h, esperado=%02h", what, value[7:0], expected))
+    end
+    else
+      `uvm_info("PRIO_ALL", $sformatf(
+        "%s: IIR=%02h correcto", what, value[7:0]), UVM_LOW)
+  endtask
+
+  task pa_check_irq(string what, bit expected);
+    pa_irq_checks++;
+    if (irq_vif.mon_cb.int_o !== expected) begin
+      pa_errors++;
+      `uvm_error("PRIO_ALL", $sformatf(
+        "%s: int_o=%b, esperado=%b", what,
+        irq_vif.mon_cb.int_o, expected))
+    end
+  endtask
+
+  task pa_read_lsr(string what, bit check_parity);
+    uvm_status_e st;
+    uvm_reg_data_t data;
+    ral.regs.LSR.read(st, data, .parent(this));
+    pa_lsr_checks++;
+    if (st != UVM_IS_OK || (check_parity && data[2] !== 1'b1)) begin
+      pa_errors++;
+      `uvm_error("PRIO_ALL", $sformatf(
+        "%s: LSR=%02h, se esperaba error de paridad=%0b",
+        what, data[7:0], check_parity))
+    end
+  endtask
+
+  task pa_read_msr();
+    uvm_status_e st;
+    uvm_reg_data_t data;
+    ral.regs.MSR.read(st, data, .parent(this));
+    pa_msr_reads++;
+    if (st != UVM_IS_OK || data[3:0] == 4'b0000) begin
+      pa_errors++;
+      `uvm_error("PRIO_ALL", $sformatf(
+        "MSR=%02h, se esperaba algun delta de modem", data[7:0]))
+    end
+  endtask
+
+  task pa_rbr();
+    uvm_status_e st;
+    uvm_reg_data_t data;
+    ral.regs.RBR.read(st, data, .parent(this));
+    pa_rbr_reads++;
+    if (st != UVM_IS_OK) begin
+      pa_errors++;
+      `uvm_error("PRIO_ALL", "Fallo la lectura de RBR")
+    end
+  endtask
+
+  // Deshabilitamos IRQ antes de limpiar FIFO, LSR y MSR.
+  task pa_prepare(bit [3:0] ier_bits);
+    uvm_status_e st;
+    uvm_reg_data_t data;
+    write_reg(ral.regs.IER, 8'h00);
+    ral.write_dl(16'd8, st, this);
+    if (st != UVM_IS_OK)
+      `uvm_fatal("PRIO_ALL", "No se pudo fijar DL=8")
+    write_reg(ral.regs.FCR, 8'h47);
+    write_reg(ral.regs.LCR, 8'h1B);
+    ral.regs.LSR.read(st, data, .parent(this));
+    if (st != UVM_IS_OK)
+      `uvm_fatal("PRIO_ALL", "No se pudo limpiar LSR")
+    ral.regs.MSR.read(st, data, .parent(this));
+    if (st != UVM_IS_OK)
+      `uvm_fatal("PRIO_ALL", "No se pudo limpiar MSR")
+    repeat (20) @(wb_vif.monitor_cb);
+    write_reg(ral.regs.IER, {4'b0000, ier_bits});
+    repeat (20) @(wb_vif.monitor_cb);
+  endtask
+
+  // Una trama por llamada; cambiamos solo la probabilidad de error.
+  task pa_send_rx(bit parity_error);
+    cfg.ser_cfg.ser_parity_err_pct = parity_error ? 100 : 0;
+    rda_send_byte();
+    cfg.ser_cfg.ser_parity_err_pct = 0;
+  endtask
+
+  task pa_send_four(bit first_bad);
+    pa_send_rx(first_bad);
+    repeat (8) @(wb_vif.monitor_cb);
+    repeat (3) begin
+      pa_send_rx(1'b0);
+      repeat (8) @(wb_vif.monitor_cb);
+    end
+  endtask
+
+  // Dos cambios dejan los pines como estaban y generan deltas MSR.
+  task pa_modem_change();
+    mod_seq seq;
+    seq = mod_seq::type_id::create("prio_modem_seq");
+    seq.num_steps = 2;
+    seq.start(p_sequencer.modem_sqr);
+    repeat (24) @(wb_vif.monitor_cb);
+  endtask
+
+  // El timeout es de cuatro caracteres; siete dejan margen de sobra.
+  task pa_wait_timeout();
+    repeat (7 * 12 * 16 * 8) @(wb_vif.monitor_cb);
+  endtask
+
+  function void pa_case_done(string label_name, int unsigned errors_before);
+    if (pa_errors == errors_before) begin
+      pa_cases_ok++;
+      `uvm_info("PRIO_ALL", {"PASS: ", label_name}, UVM_LOW)
+    end
+    else
+      `uvm_error("PRIO_ALL", {"FAIL: ", label_name})
+  endfunction
+
+  task prio_all_test(bit [7:0] original_fcr,
+                     bit [7:0] original_lcr,
+                     bit [7:0] original_ier);
+    config_serie s;
+    int unsigned old_payload_max, old_payload_tail;
+    int unsigned old_delay_max, old_delay_tail;
+    int unsigned old_parity_err, old_frame_err;
+    int unsigned old_break, old_glitch, old_baud_out;
+    int unsigned old_modem_pct, old_modem_delay;
+    int unsigned errors_before;
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    s = cfg.ser_cfg;
+    old_payload_max = s.ser_payload_max;
+    old_payload_tail = s.ser_payload_tail_pct;
+    old_delay_max = s.ser_delay_max;
+    old_delay_tail = s.ser_delay_tail_pct;
+    old_parity_err = s.ser_parity_err_pct;
+    old_frame_err = s.ser_frame_err_pct;
+    old_break = s.ser_break_pct;
+    old_glitch = s.ser_glitch_pct;
+    old_baud_out = s.ser_baud_out_pct;
+    old_modem_pct = cfg.modem_cfg.modem_change_pct;
+    old_modem_delay = cfg.modem_cfg.modem_delay_max;
+
+    s.ser_payload_max = 1;
+    s.ser_payload_tail_pct = 0;
+    s.ser_delay_max = 0;
+    s.ser_delay_tail_pct = 0;
+    s.ser_parity_err_pct = 0;
+    s.ser_frame_err_pct = 0;
+    s.ser_break_pct = 0;
+    s.ser_glitch_pct = 0;
+    s.ser_baud_out_pct = 0;
+    cfg.modem_cfg.modem_change_pct = 100;
+    cfg.modem_cfg.modem_delay_max = 0;
+
+    pa_iir_checks = 0;
+    pa_irq_checks = 0;
+    pa_lsr_checks = 0;
+    pa_rbr_reads = 0;
+    pa_msr_reads = 0;
+    pa_errors = 0;
+    pa_cases_ok = 0;
+    `uvm_info("PRIO_ALL", "Iniciando 7 pruebas de prioridad", UVM_LOW)
+
+    // Usamos DL=8 para que las tramas con errores sean estables.
+    ral.write_dl(16'd8, st, this);
+    if (st != UVM_IS_OK)
+      `uvm_fatal("PRIO_ALL", "No se pudo configurar DL=8")
+    write_reg(ral.regs.LCR, 8'h1B);
+
+    // 1. RLS > THRE, reutilizando la prueba dirigida ya aprobada.
+    write_reg(ral.regs.IER, 8'h06);
+    prio_rls_thre_test(original_fcr, original_lcr);
+    pa_iir_checks += prio_iir_checks;
+    pa_irq_checks += prio_irq_checks;
+    pa_lsr_checks += prio_lsr_checks;
+    pa_rbr_reads += prio_rbr_reads;
+    pa_errors += prio_errors;
+    if (prio_errors == 0) begin
+      pa_cases_ok++;
+      `uvm_info("PRIO_ALL", "PASS: RLS > THRE", UVM_LOW)
+    end
+
+    // 2. RLS > RDA.
+    errors_before = pa_errors;
+    pa_prepare(4'h5);
+    pa_send_four(1'b1);
+    pa_check_irq("RLS/RDA ambas pendientes", 1'b1);
+    pa_check_iir("RLS > RDA", 8'hC6);
+    pa_read_lsr("Reconocer RLS", 1'b1);
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Despues de RLS queda RDA", 8'hC4);
+    pa_rbr();
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_irq("RDA limpia bajo trigger", 1'b0);
+    pa_check_iir("Sin RDA", 8'hC1);
+    repeat (3) pa_rbr();
+    pa_case_done("RLS > RDA", errors_before);
+
+    // 3. RDA > THRE.
+    errors_before = pa_errors;
+    pa_prepare(4'h3);
+    pa_send_four(1'b0);
+    pa_check_iir("RDA > THRE", 8'hC4);
+    pa_rbr();
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_irq("THRE sigue activa", 1'b1);
+    pa_check_iir("Queda THRE", 8'hC2);
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("THRE reconocida", 8'hC1);
+    repeat (3) pa_rbr();
+    pa_check_irq("RDA/THRE atendidas", 1'b0);
+    pa_case_done("RDA > THRE", errors_before);
+
+    // 4. THRE > MSI.
+    errors_before = pa_errors;
+    pa_prepare(4'hA);
+    pa_modem_change();
+    pa_check_iir("THRE > MSI", 8'hC2);
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Queda MSI", 8'hC0);
+    pa_read_msr();
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_irq("MSI atendida", 1'b0);
+    pa_check_iir("Sin THRE/MSI", 8'hC1);
+    pa_case_done("THRE > MSI", errors_before);
+
+    // 5. RLS > CTI, con FIFO por debajo del trigger.
+    errors_before = pa_errors;
+    pa_prepare(4'h5);
+    pa_send_rx(1'b1);
+    pa_wait_timeout();
+    pa_check_iir("RLS > CTI", 8'hC6);
+    pa_read_lsr("Reconocer RLS, queda timeout", 1'b1);
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Queda CTI", 8'hCC);
+    pa_rbr();
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_irq("CTI limpia", 1'b0);
+    pa_check_iir("Sin RLS/CTI", 8'hC1);
+    pa_case_done("RLS > CTI", errors_before);
+
+    // 6. CTI > THRE.
+    errors_before = pa_errors;
+    pa_prepare(4'h3);
+    pa_send_rx(1'b0);
+    pa_wait_timeout();
+    pa_check_iir("CTI > THRE", 8'hCC);
+    pa_rbr();
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Queda THRE luego de CTI", 8'hC2);
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("THRE reconocida", 8'hC1);
+    pa_check_irq("Sin CTI/THRE", 1'b0);
+    pa_case_done("CTI > THRE", errors_before);
+
+    // 7. Cuatro causas al mismo tiempo: RLS > RDA > THRE > MSI.
+    errors_before = pa_errors;
+    pa_prepare(4'hF);
+    pa_modem_change();
+    pa_send_four(1'b1);
+    pa_check_iir("Todas: primero RLS", 8'hC6);
+    pa_read_lsr("Todas: limpiar RLS", 1'b1);
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Todas: luego RDA", 8'hC4);
+    pa_rbr();
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Todas: luego THRE", 8'hC2);
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Todas: finalmente MSI", 8'hC0);
+    pa_read_msr();
+    repeat (12) @(wb_vif.monitor_cb);
+    pa_check_iir("Todas: atendidas", 8'hC1);
+    repeat (3) pa_rbr();
+    pa_check_irq("Todas: int_o apagada", 1'b0);
+    pa_case_done("RLS > RDA > THRE > MSI", errors_before);
+
+    // Dejamos las interfaces y la configuracion como estaban.
+    write_reg(ral.regs.IER, 8'h00);
+    write_reg(ral.regs.FCR, 8'h47);
+    ral.regs.LSR.read(st, value, .parent(this));
+    ral.regs.MSR.read(st, value, .parent(this));
+    ral.write_dl(cfg.ser_cfg.dl, st, this);
+    if (st != UVM_IS_OK)
+      `uvm_fatal("PRIO_ALL", "No se pudo restaurar el divisor")
+    write_reg(ral.regs.LCR, original_lcr);
+    write_reg(ral.regs.FCR, original_fcr);
+    write_reg(ral.regs.IER, original_ier);
+
+    s.ser_payload_max = old_payload_max;
+    s.ser_payload_tail_pct = old_payload_tail;
+    s.ser_delay_max = old_delay_max;
+    s.ser_delay_tail_pct = old_delay_tail;
+    s.ser_parity_err_pct = old_parity_err;
+    s.ser_frame_err_pct = old_frame_err;
+    s.ser_break_pct = old_break;
+    s.ser_glitch_pct = old_glitch;
+    s.ser_baud_out_pct = old_baud_out;
+    cfg.modem_cfg.modem_change_pct = old_modem_pct;
+    cfg.modem_cfg.modem_delay_max = old_modem_delay;
+
+    `uvm_info("PRIO_ALL", $sformatf(
+      "FIN: casos=%0d/7, IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR=%0d, MSR=%0d, errores=%0d",
+      pa_cases_ok, pa_iir_checks, pa_irq_checks, pa_lsr_checks,
+      pa_rbr_reads, pa_msr_reads, pa_errors), UVM_LOW)
+    if (pa_cases_ok != 7 || pa_errors != 0)
+      `uvm_error("PRIO_ALL", "La suite de prioridades no paso completa")
   endtask
 
   task tx_thread();
