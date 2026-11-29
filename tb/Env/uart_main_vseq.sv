@@ -37,6 +37,12 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
   int unsigned rls_rbr_reads;
   int unsigned rls_errors;
 
+  int unsigned prio_iir_checks;
+  int unsigned prio_irq_checks;
+  int unsigned prio_lsr_checks;
+  int unsigned prio_rbr_reads;
+  int unsigned prio_errors;
+
   function new(string name = "uart_main_vseq");
     super.new(name);
     bus_guard = new(1);
@@ -178,6 +184,17 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
       end
       else
         rls_directed_test(fcr, lcr);
+    end
+
+    // Cuando RLS y THRE estan habilitadas, comprobamos su prioridad.
+    if (ier[3:0] == 4'b0110) begin
+      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+          lcr[6] || mcr[4]) begin
+        `uvm_warning("PRIO_TEST",
+          "Prioridad RLS/THRE omitida: requiere DL=1..32, sin break y sin loopback")
+      end
+      else
+        prio_rls_thre_test(fcr, lcr);
     end
 
     traffic_done = 0;
@@ -954,6 +971,178 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
       "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
       rls_iir_checks, rls_irq_checks, rls_lsr_checks,
       rls_rbr_reads, rls_errors), UVM_LOW)
+  endtask
+
+  // Esta prueba observa solo puertos y lecturas del UART.
+  // No leemos IIR mientras THRE sea la unica causa pendiente,
+  // porque leer IIR en ese momento limpiaria la interrupcion.
+  task prio_check_iir(string step_name, bit [7:0] expected_value);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.IIR.read(st, value, .parent(this));
+    prio_iir_checks++;
+
+    if (st != UVM_IS_OK || value[7:0] !== expected_value) begin
+      prio_errors++;
+      `uvm_error("PRIO_TEST", $sformatf(
+        "%s: IIR=%02h, esperado=%02h, status=%s",
+        step_name, value[7:0], expected_value, st.name()))
+    end
+    else
+      `uvm_info("PRIO_TEST", $sformatf(
+        "%s: IIR=%02h correcto", step_name, value[7:0]), UVM_LOW)
+  endtask
+
+  task prio_check_irq(string step_name, bit expected_level);
+    prio_irq_checks++;
+
+    if (irq_vif.mon_cb.int_o !== expected_level) begin
+      prio_errors++;
+      `uvm_error("PRIO_TEST", $sformatf(
+        "%s: int_o=%b, esperado=%b",
+        step_name, irq_vif.mon_cb.int_o, expected_level))
+    end
+    else
+      `uvm_info("PRIO_TEST", $sformatf(
+        "%s: int_o=%b correcto", step_name, expected_level), UVM_LOW)
+  endtask
+
+  task prio_rls_thre_test(bit [7:0] original_fcr,
+                          bit [7:0] original_lcr);
+    config_serie s;
+    int unsigned old_payload_max;
+    int unsigned old_payload_tail;
+    int unsigned old_delay_max;
+    int unsigned old_delay_tail;
+    int unsigned old_parity_err;
+    int unsigned old_frame_err;
+    int unsigned old_break;
+    int unsigned old_glitch;
+    int unsigned old_baud_out;
+    uvm_status_e st;
+    uvm_reg_data_t lsr;
+    uvm_reg_data_t data;
+
+    s = cfg.ser_cfg;
+    prio_iir_checks = 0;
+    prio_irq_checks = 0;
+    prio_lsr_checks = 0;
+    prio_rbr_reads = 0;
+    prio_errors = 0;
+
+    `uvm_info("PRIO_TEST", "Inicia prioridad RLS sobre THRE", UVM_LOW)
+
+    // Usamos exactamente una trama con error de paridad.
+    old_payload_max  = s.ser_payload_max;
+    old_payload_tail = s.ser_payload_tail_pct;
+    old_delay_max    = s.ser_delay_max;
+    old_delay_tail   = s.ser_delay_tail_pct;
+    old_parity_err   = s.ser_parity_err_pct;
+    old_frame_err    = s.ser_frame_err_pct;
+    old_break        = s.ser_break_pct;
+    old_glitch       = s.ser_glitch_pct;
+    old_baud_out     = s.ser_baud_out_pct;
+
+    s.ser_payload_max      = 1;
+    s.ser_payload_tail_pct = 0;
+    s.ser_delay_max        = 0;
+    s.ser_delay_tail_pct   = 0;
+    s.ser_parity_err_pct   = 100;
+    s.ser_frame_err_pct    = 0;
+    s.ser_break_pct        = 0;
+    s.ser_glitch_pct       = 0;
+    s.ser_baud_out_pct     = 0;
+
+    // FCR=47 habilita FIFO y usa trigger 4; 8E1 para paridad.
+    // DL=8 ya fue utilizado con exito en la prueba RLS individual.
+    ral.write_dl(16'd8, st, this);
+    if (st != UVM_IS_OK)
+      `uvm_fatal("PRIO_TEST", "No se pudo configurar DL=8")
+    write_reg(ral.regs.LCR, 8'h1B);
+    write_reg(ral.regs.FCR, 8'h47);
+    repeat (20) @(wb_vif.monitor_cb);
+
+    // THRE debe estar pendiente porque THR sigue vacio.
+    // Leer LSR ahora es seguro: todavia no enviamos el error RX.
+    ral.regs.LSR.read(st, lsr, .parent(this));
+    prio_lsr_checks++;
+    if (st != UVM_IS_OK || lsr[5] !== 1'b1 ||
+        lsr[4:1] !== 4'b0000) begin
+      prio_errors++;
+      `uvm_error("PRIO_TEST", $sformatf(
+        "Antes de RX: LSR=%02h, esperado THRE=1 y sin errores", lsr[7:0]))
+    end
+    prio_check_irq("Solo THRE pendiente antes de RX", 1'b1);
+
+    // No leemos IIR aqui: eso reconoceria y limpiaria THRE.
+    // La secuencia RX termina cuando el driver envio toda la trama.
+    rda_send_byte();
+    repeat (20) @(wb_vif.monitor_cb);
+
+    // Ahora RLS y THRE estan pendientes a la vez.
+    // La primera lectura de IIR debe reportar RLS, no THRE.
+    prio_check_irq("RLS y THRE pendientes", 1'b1);
+    prio_check_iir("RLS tiene prioridad sobre THRE", 8'hC6);
+
+    // Leer IIR con RLS no elimina ni RLS ni THRE.
+    repeat (8) @(wb_vif.monitor_cb);
+    prio_check_iir("Leer IIR no limpia RLS", 8'hC6);
+
+    // Solo ahora leemos LSR y limpiamos la causa RLS.
+    ral.regs.LSR.read(st, lsr, .parent(this));
+    prio_lsr_checks++;
+    if (st != UVM_IS_OK || lsr[2] !== 1'b1 ||
+        lsr[0] !== 1'b1 || lsr[7] !== 1'b1) begin
+      prio_errors++;
+      `uvm_error("PRIO_TEST", $sformatf(
+        "LSR=%02h, esperado error de paridad y dato RX", lsr[7:0]))
+    end
+    else
+      `uvm_info("PRIO_TEST", $sformatf(
+        "RLS reconocida con LSR=%02h", lsr[7:0]), UVM_LOW)
+
+    repeat (12) @(wb_vif.monitor_cb);
+    prio_check_irq("THRE sigue solicitando interrupcion", 1'b1);
+    prio_check_iir("Luego de limpiar RLS aparece THRE", 8'hC2);
+
+    // La lectura anterior de IIR con ID THRE reconoce esa causa.
+    repeat (12) @(wb_vif.monitor_cb);
+    prio_check_irq("IIR limpia THRE", 1'b0);
+    prio_check_iir("Sin causas pendientes", 8'hC1);
+
+    // Vaciamos RX para no afectar el trafico normal.
+    ral.regs.RBR.read(st, data, .parent(this));
+    prio_rbr_reads++;
+    if (st != UVM_IS_OK) begin
+      prio_errors++;
+      `uvm_error("PRIO_TEST", "No se pudo leer RBR")
+    end
+    repeat (12) @(wb_vif.monitor_cb);
+    prio_check_irq("Fin de prueba", 1'b0);
+    prio_check_iir("FIFO drenada, sin interrupcion", 8'hC1);
+
+    // Restauramos la configuracion usada por el resto del test.
+    s.ser_payload_max      = old_payload_max;
+    s.ser_payload_tail_pct = old_payload_tail;
+    s.ser_delay_max        = old_delay_max;
+    s.ser_delay_tail_pct   = old_delay_tail;
+    s.ser_parity_err_pct   = old_parity_err;
+    s.ser_frame_err_pct    = old_frame_err;
+    s.ser_break_pct        = old_break;
+    s.ser_glitch_pct       = old_glitch;
+    s.ser_baud_out_pct     = old_baud_out;
+
+    ral.write_dl(cfg.ser_cfg.dl, st, this);
+    if (st != UVM_IS_OK)
+      `uvm_fatal("PRIO_TEST", "No se pudo restaurar DL")
+    write_reg(ral.regs.LCR, original_lcr);
+    write_reg(ral.regs.FCR, original_fcr);
+
+    `uvm_info("PRIO_TEST", $sformatf(
+      "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
+      prio_iir_checks, prio_irq_checks, prio_lsr_checks,
+      prio_rbr_reads, prio_errors), UVM_LOW)
   endtask
 
   task tx_thread();
