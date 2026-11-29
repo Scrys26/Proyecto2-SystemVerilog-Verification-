@@ -15,6 +15,10 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
   bit traffic_done;
   semaphore bus_guard;
 
+  int unsigned thre_iir_checks;
+  int unsigned thre_irq_checks;
+  int unsigned thre_errors;
+
   function new(string name = "uart_main_vseq");
     super.new(name);
     bus_guard = new(1);
@@ -122,6 +126,18 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     write_reg(ral.regs.IER, ier);
     write_reg(ral.regs.MCR, mcr);
 
+    // Esta prueba dirigida corre antes de iniciar los hilos de trafico.
+    // Solo se activa cuando THRE es la unica fuente habilitada.
+    if (ier[3:0] == 4'b0010) begin
+      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+          lcr[6] || mcr[4]) begin
+        `uvm_warning("THRE_TEST",
+          "THRE dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+      end
+      else
+        thre_directed_test();
+    end
+
     traffic_done = 0;
 
     fork
@@ -157,6 +173,129 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     if (st != UVM_IS_OK)
       `uvm_fatal("MAIN_VSEQ",
         $sformatf("Fallo escritura de %s", rg.get_name()))
+  endtask
+
+  // Esta prueba no usa LSR[5] del modelo porque su retardo es aproximado.
+  // Comprueba la IRQ usando IIR e int_o del DUT, con tiempo de espera acotado.
+  task thre_check_iir(string step_name, bit [3:0] expected_id);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.IIR.read(st, value, .parent(this));
+    thre_iir_checks++;
+
+    if (st != UVM_IS_OK || value[3:0] !== expected_id) begin
+      thre_errors++;
+      `uvm_error("THRE_TEST", $sformatf(
+        "%s: IIR=%02h, esperado ID=%01h, status=%s",
+        step_name, value[7:0], expected_id, st.name()))
+    end
+    else
+      `uvm_info("THRE_TEST", $sformatf(
+        "%s: IIR=%02h correcto", step_name, value[7:0]), UVM_LOW)
+  endtask
+
+  task thre_check_irq(string step_name, bit expected_level);
+    thre_irq_checks++;
+
+    if (irq_vif.mon_cb.int_o !== expected_level) begin
+      thre_errors++;
+      `uvm_error("THRE_TEST", $sformatf(
+        "%s: int_o=%b, esperado=%b",
+        step_name, irq_vif.mon_cb.int_o, expected_level))
+    end
+    else
+      `uvm_info("THRE_TEST", $sformatf(
+        "%s: int_o=%b correcto", step_name, expected_level), UVM_LOW)
+  endtask
+
+  task thre_wait_empty(output bit ready);
+    uvm_status_e st;
+    uvm_reg_data_t lsr;
+
+    ready = 0;
+
+    // THRE puede tardar aproximadamente un caracter en volver a 1.
+    for (int i = 0; i < 25; i++) begin
+      repeat (16 * int'(cfg.ser_cfg.dl)) @(wb_vif.monitor_cb);
+      ral.regs.LSR.read(st, lsr, .parent(this));
+
+      if (st != UVM_IS_OK) begin
+        thre_errors++;
+        `uvm_error("THRE_TEST", "Fallo la lectura de LSR")
+        return;
+      end
+
+      if (lsr[5] === 1'b1) begin
+        ready = 1;
+        return;
+      end
+    end
+
+    thre_errors++;
+    `uvm_error("THRE_TEST", "THRE no volvio a 1 dentro del limite")
+  endtask
+
+  task thre_directed_test();
+    bit ready;
+    uvm_status_e st;
+    uvm_reg_data_t lsr;
+
+    thre_iir_checks = 0;
+    thre_irq_checks = 0;
+    thre_errors = 0;
+
+    `uvm_info("THRE_TEST", "Inicia prueba dirigida THRE", UVM_LOW)
+
+    // Con IER[1]=1 y THR vacio, THRE debe estar pendiente.
+    repeat (8) @(wb_vif.monitor_cb);
+    thre_check_irq("THR vacio", 1'b1);
+    thre_check_iir("THRE inicial", 4'h2);
+
+    // Leer IIR cuando identifica THRE limpia esa interrupcion.
+    repeat (8) @(wb_vif.monitor_cb);
+    thre_check_irq("Despues de leer IIR", 1'b0);
+    thre_check_iir("THRE reconocido", 4'h1);
+
+    // Un byte escrito en THR mantiene THRE desactivada temporalmente.
+    write_reg(ral.regs.THR, 8'h55);
+    repeat (8) @(wb_vif.monitor_cb);
+    ral.regs.LSR.read(st, lsr, .parent(this));
+    if (st != UVM_IS_OK || lsr[5] !== 1'b0) begin
+      thre_errors++;
+      `uvm_error("THRE_TEST", $sformatf(
+        "Tras escribir THR, LSR[5]=%b esperado=0", lsr[5]))
+    end
+    thre_check_irq("Primer byte en THR", 1'b0);
+    thre_check_iir("THR ocupado", 4'h1);
+
+    // Cuando THRE reaparece, comprobamos que int_o suba.
+    thre_wait_empty(ready);
+    if (!ready)
+      return;
+    repeat (8) @(wb_vif.monitor_cb);
+    thre_check_irq("THRE vuelve a activarse", 1'b1);
+
+    // Esta vez limpiamos THRE escribiendo en THR, sin leer IIR.
+    write_reg(ral.regs.THR, 8'hA5);
+    repeat (8) @(wb_vif.monitor_cb);
+    thre_check_irq("THRE limpiada por escritura THR", 1'b0);
+    thre_check_iir("Despues de escribir THR", 4'h1);
+
+    // La nueva transmision debe volver a generar THRE.
+    thre_wait_empty(ready);
+    if (!ready)
+      return;
+    repeat (8) @(wb_vif.monitor_cb);
+    thre_check_irq("Segunda activacion THRE", 1'b1);
+    thre_check_iir("Segunda THRE", 4'h2);
+    repeat (8) @(wb_vif.monitor_cb);
+    thre_check_irq("Segunda limpieza por IIR", 1'b0);
+    thre_check_iir("Sin pendientes al final", 4'h1);
+
+    `uvm_info("THRE_TEST", $sformatf(
+      "FIN: IIR checks=%0d, int_o checks=%0d, errores=%0d",
+      thre_iir_checks, thre_irq_checks, thre_errors), UVM_LOW)
   endtask
 
   task tx_thread();
