@@ -19,6 +19,12 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
   int unsigned thre_irq_checks;
   int unsigned thre_errors;
 
+  int unsigned rda_iir_checks;
+  int unsigned rda_irq_checks;
+  int unsigned rda_lsr_checks;
+  int unsigned rda_rbr_reads;
+  int unsigned rda_errors;
+
   function new(string name = "uart_main_vseq");
     super.new(name);
     bus_guard = new(1);
@@ -136,6 +142,17 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
       end
       else
         thre_directed_test();
+    end
+
+    // Probamos RDA antes del trafico concurrente, solo con IER[0].
+    if (ier[3:0] == 4'b0001) begin
+      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+          lcr[6] || mcr[4]) begin
+        `uvm_warning("RDA_TEST",
+          "RDA dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+      end
+      else
+        rda_directed_test(fcr);
     end
 
     traffic_done = 0;
@@ -296,6 +313,191 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     `uvm_info("THRE_TEST", $sformatf(
       "FIN: IIR checks=%0d, int_o checks=%0d, errores=%0d",
       thre_iir_checks, thre_irq_checks, thre_errors), UVM_LOW)
+  endtask
+
+  // El RDA se mantiene activo mientras RX tenga al menos 4 bytes.
+  task rda_check_iir(string step_name, bit [7:0] expected_value);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.IIR.read(st, value, .parent(this));
+    rda_iir_checks++;
+
+    if (st != UVM_IS_OK || value[7:0] !== expected_value) begin
+      rda_errors++;
+      `uvm_error("RDA_TEST", $sformatf(
+        "%s: IIR=%02h, esperado=%02h, status=%s",
+        step_name, value[7:0], expected_value, st.name()))
+    end
+    else
+      `uvm_info("RDA_TEST", $sformatf(
+        "%s: IIR=%02h correcto", step_name, value[7:0]), UVM_LOW)
+  endtask
+
+  task rda_check_irq(string step_name, bit expected_level);
+    rda_irq_checks++;
+
+    if (irq_vif.mon_cb.int_o !== expected_level) begin
+      rda_errors++;
+      `uvm_error("RDA_TEST", $sformatf(
+        "%s: int_o=%b, esperado=%b",
+        step_name, irq_vif.mon_cb.int_o, expected_level))
+    end
+    else
+      `uvm_info("RDA_TEST", $sformatf(
+        "%s: int_o=%b correcto", step_name, expected_level), UVM_LOW)
+  endtask
+
+  task rda_check_lsr(string step_name, bit expected_dr);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.LSR.read(st, value, .parent(this));
+    rda_lsr_checks++;
+
+    if (st != UVM_IS_OK || value[0] !== expected_dr) begin
+      rda_errors++;
+      `uvm_error("RDA_TEST", $sformatf(
+        "%s: LSR[0]=%b, esperado=%b, status=%s",
+        step_name, value[0], expected_dr, st.name()))
+    end
+  endtask
+
+  // Usamos la secuencia de Diego con un solo caracter por llamada.
+  task rda_send_byte();
+    serie_rx_seq seq;
+
+    seq = serie_rx_seq::type_id::create("rda_rx_byte");
+    seq.start(p_sequencer.ser_sqr);
+  endtask
+
+  task rda_read_byte();
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.RBR.read(st, value, .parent(this));
+    rda_rbr_reads++;
+
+    if (st != UVM_IS_OK) begin
+      rda_errors++;
+      `uvm_error("RDA_TEST", "Fallo al leer RBR")
+    end
+  endtask
+
+  task rda_directed_test(bit [7:0] original_fcr);
+    config_serie s;
+    int unsigned old_payload_max;
+    int unsigned old_payload_tail;
+    int unsigned old_delay_max;
+    int unsigned old_delay_tail;
+    int unsigned old_parity_err;
+    int unsigned old_frame_err;
+    int unsigned old_break;
+    int unsigned old_glitch;
+    int unsigned old_baud_out;
+    bit irq_seen;
+
+    s = cfg.ser_cfg;
+    rda_iir_checks = 0;
+    rda_irq_checks = 0;
+    rda_lsr_checks = 0;
+    rda_rbr_reads = 0;
+    rda_errors = 0;
+
+    `uvm_info("RDA_TEST", "Inicia prueba dirigida RDA con trigger de 4 bytes", UVM_LOW)
+
+    // Guardamos la configuracion para no afectar el trafico normal.
+    old_payload_max  = s.ser_payload_max;
+    old_payload_tail = s.ser_payload_tail_pct;
+    old_delay_max    = s.ser_delay_max;
+    old_delay_tail   = s.ser_delay_tail_pct;
+    old_parity_err   = s.ser_parity_err_pct;
+    old_frame_err    = s.ser_frame_err_pct;
+    old_break        = s.ser_break_pct;
+    old_glitch       = s.ser_glitch_pct;
+    old_baud_out     = s.ser_baud_out_pct;
+
+    s.ser_payload_max      = 1;
+    s.ser_payload_tail_pct = 0;
+    s.ser_delay_max        = 0;
+    s.ser_delay_tail_pct   = 0;
+    s.ser_parity_err_pct   = 0;
+    s.ser_frame_err_pct    = 0;
+    s.ser_break_pct        = 0;
+    s.ser_glitch_pct       = 0;
+    s.ser_baud_out_pct     = 0;
+
+    // FCR=0x47: FIFO activada, limpiar RX/TX, trigger de 4 bytes.
+    write_reg(ral.regs.FCR, 8'h47);
+    repeat (12) @(wb_vif.monitor_cb);
+    rda_check_lsr("FIFO vacia", 1'b0);
+    rda_check_iir("Antes de recibir", 8'hC1);
+    rda_check_irq("Antes de recibir", 1'b0);
+
+    // Recibimos tres bytes. Todavia no debe aparecer RDA.
+    for (int unsigned i = 0; i < 3; i++) begin
+      rda_send_byte();
+      repeat (12) @(wb_vif.monitor_cb);
+      rda_check_lsr($sformatf("Luego de %0d byte(s)", i + 1), 1'b1);
+      rda_check_iir($sformatf("Debajo del trigger: %0d", i + 1), 8'hC1);
+      rda_check_irq($sformatf("Debajo del trigger: %0d", i + 1), 1'b0);
+    end
+
+    // El cuarto byte alcanza el trigger.
+    rda_send_byte();
+    irq_seen = 0;
+    for (int unsigned i = 0; i < 16 * int'(s.dl) * 12; i++) begin
+      @(wb_vif.monitor_cb);
+      if (irq_vif.mon_cb.int_o === 1'b1) begin
+        irq_seen = 1;
+        break;
+      end
+    end
+    if (!irq_seen) begin
+      rda_errors++;
+      `uvm_error("RDA_TEST", "RDA no se activo al recibir el cuarto byte")
+    end
+
+    rda_check_lsr("Cuatro bytes recibidos", 1'b1);
+    rda_check_irq("FIFO alcanzo trigger", 1'b1);
+    rda_check_iir("RDA pendiente", 8'hC4);
+
+    // Leer IIR NO limpia RDA: la FIFO sigue con 4 bytes.
+    repeat (8) @(wb_vif.monitor_cb);
+    rda_check_irq("Leer IIR no limpia RDA", 1'b1);
+    rda_check_iir("RDA sigue pendiente", 8'hC4);
+
+    // Un RBR reduce la ocupacion de 4 a 3 y limpia RDA.
+    rda_read_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    rda_check_irq("Luego de leer un RBR", 1'b0);
+    rda_check_iir("Debajo del trigger", 8'hC1);
+    rda_check_lsr("Aun quedan tres bytes", 1'b1);
+
+    // Vaciamos la FIFO. El scoreboard serie verifica los datos.
+    repeat (3)
+      rda_read_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    rda_check_lsr("FIFO vacia al final", 1'b0);
+    rda_check_irq("Fin del drenaje", 1'b0);
+    rda_check_iir("Sin interrupciones al final", 8'hC1);
+
+    // Restauramos los knobs y el trigger original.
+    s.ser_payload_max      = old_payload_max;
+    s.ser_payload_tail_pct = old_payload_tail;
+    s.ser_delay_max        = old_delay_max;
+    s.ser_delay_tail_pct   = old_delay_tail;
+    s.ser_parity_err_pct   = old_parity_err;
+    s.ser_frame_err_pct    = old_frame_err;
+    s.ser_break_pct        = old_break;
+    s.ser_glitch_pct       = old_glitch;
+    s.ser_baud_out_pct     = old_baud_out;
+    write_reg(ral.regs.FCR, original_fcr);
+
+    `uvm_info("RDA_TEST", $sformatf(
+      "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
+      rda_iir_checks, rda_irq_checks, rda_lsr_checks,
+      rda_rbr_reads, rda_errors), UVM_LOW)
   endtask
 
   task tx_thread();
