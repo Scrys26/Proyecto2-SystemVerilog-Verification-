@@ -33,7 +33,7 @@ sva/uart_sva.sv
 sva/uart_sva_bind.sv
 sva/uart_serie_sva.sv
 sva/uart_serie_sva_bind.sv
-sva/uart_modem_sva.sv
+sva/uart_mod_sva.sv
 
 // ---- Ambiente UVM: después del RTL para que las macros de uart_defines.v ya existan ----
 tb/ral/dlab0_rm_pkg.sv
