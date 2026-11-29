@@ -25,6 +25,12 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
   int unsigned rda_rbr_reads;
   int unsigned rda_errors;
 
+  int unsigned cti_iir_checks;
+  int unsigned cti_irq_checks;
+  int unsigned cti_lsr_checks;
+  int unsigned cti_rbr_reads;
+  int unsigned cti_errors;
+
   function new(string name = "uart_main_vseq");
     super.new(name);
     bus_guard = new(1);
@@ -151,8 +157,10 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
         `uvm_warning("RDA_TEST",
           "RDA dirigido omitido: requiere DL=1..32, sin break y sin loopback")
       end
-      else
+      else begin
         rda_directed_test(fcr);
+        cti_directed_test(fcr);
+      end
     end
 
     traffic_done = 0;
@@ -498,6 +506,218 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
       "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
       rda_iir_checks, rda_irq_checks, rda_lsr_checks,
       rda_rbr_reads, rda_errors), UVM_LOW)
+  endtask
+
+
+  // CTI sucede si RX tiene datos y pasan cuatro tiempos de caracter sin actividad.
+  task cti_check_iir(string step_name, bit [7:0] expected_value);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.IIR.read(st, value, .parent(this));
+    cti_iir_checks++;
+
+    if (st != UVM_IS_OK || value[7:0] !== expected_value) begin
+      cti_errors++;
+      `uvm_error("CTI_TEST", $sformatf(
+        "%s: IIR=%02h, esperado=%02h, status=%s",
+        step_name, value[7:0], expected_value, st.name()))
+    end
+    else
+      `uvm_info("CTI_TEST", $sformatf(
+        "%s: IIR=%02h correcto", step_name, value[7:0]), UVM_LOW)
+  endtask
+
+  task cti_check_irq(string step_name, bit expected_level);
+    cti_irq_checks++;
+
+    if (irq_vif.mon_cb.int_o !== expected_level) begin
+      cti_errors++;
+      `uvm_error("CTI_TEST", $sformatf(
+        "%s: int_o=%b, esperado=%b",
+        step_name, irq_vif.mon_cb.int_o, expected_level))
+    end
+    else
+      `uvm_info("CTI_TEST", $sformatf(
+        "%s: int_o=%b correcto", step_name, expected_level), UVM_LOW)
+  endtask
+
+  task cti_check_lsr(string step_name, bit expected_dr);
+    uvm_status_e st;
+    uvm_reg_data_t value;
+
+    ral.regs.LSR.read(st, value, .parent(this));
+    cti_lsr_checks++;
+
+    if (st != UVM_IS_OK || value[0] !== expected_dr) begin
+      cti_errors++;
+      `uvm_error("CTI_TEST", $sformatf(
+        "%s: LSR[0]=%b, esperado=%b, status=%s",
+        step_name, value[0], expected_dr, st.name()))
+    end
+    else
+      `uvm_info("CTI_TEST", $sformatf(
+        "%s: LSR[0]=%b correcto", step_name, expected_dr), UVM_LOW)
+  endtask
+
+  task cti_read_byte();
+    uvm_status_e st;
+    uvm_reg_data_t data;
+
+    ral.regs.RBR.read(st, data, .parent(this));
+    cti_rbr_reads++;
+
+    if (st != UVM_IS_OK) begin
+      cti_errors++;
+      `uvm_error("CTI_TEST", "Fallo la lectura de RBR")
+    end
+  endtask
+
+  // Esperamos un maximo de siete tiempos de caracter, sin leer registros.
+  task cti_wait_pending(string step_name);
+    bit found;
+    int unsigned max_cycles;
+
+    found = 0;
+    max_cycles = 7 * 12 * 16 * int'(cfg.ser_cfg.dl);
+
+    for (int unsigned i = 0; i < max_cycles; i++) begin
+      @(wb_vif.monitor_cb);
+      if (irq_vif.mon_cb.int_o === 1'b1) begin
+        found = 1;
+        break;
+      end
+    end
+
+    if (!found) begin
+      cti_errors++;
+      `uvm_error("CTI_TEST", $sformatf(
+        "%s: CTI no aparecio dentro de %0d ciclos",
+        step_name, max_cycles))
+    end
+  endtask
+
+  task cti_directed_test(bit [7:0] original_fcr);
+    config_serie s;
+    int unsigned old_payload_max;
+    int unsigned old_payload_tail;
+    int unsigned old_delay_max;
+    int unsigned old_delay_tail;
+    int unsigned old_parity_err;
+    int unsigned old_frame_err;
+    int unsigned old_break;
+    int unsigned old_glitch;
+    int unsigned old_baud_out;
+
+    s = cfg.ser_cfg;
+    cti_iir_checks = 0;
+    cti_irq_checks = 0;
+    cti_lsr_checks = 0;
+    cti_rbr_reads = 0;
+    cti_errors = 0;
+
+    `uvm_info("CTI_TEST", "Inicia prueba dirigida CTI, trigger de 4 bytes", UVM_LOW)
+
+    // Usamos tramas validas y un caracter por llamada.
+    old_payload_max  = s.ser_payload_max;
+    old_payload_tail = s.ser_payload_tail_pct;
+    old_delay_max    = s.ser_delay_max;
+    old_delay_tail   = s.ser_delay_tail_pct;
+    old_parity_err   = s.ser_parity_err_pct;
+    old_frame_err    = s.ser_frame_err_pct;
+    old_break        = s.ser_break_pct;
+    old_glitch       = s.ser_glitch_pct;
+    old_baud_out     = s.ser_baud_out_pct;
+
+    s.ser_payload_max      = 1;
+    s.ser_payload_tail_pct = 0;
+    s.ser_delay_max        = 0;
+    s.ser_delay_tail_pct   = 0;
+    s.ser_parity_err_pct   = 0;
+    s.ser_frame_err_pct    = 0;
+    s.ser_break_pct        = 0;
+    s.ser_glitch_pct       = 0;
+    s.ser_baud_out_pct     = 0;
+
+    // RX FIFO limpia, trigger en 4, IER[0] ya esta habilitado.
+    write_reg(ral.regs.FCR, 8'h47);
+    repeat (12) @(wb_vif.monitor_cb);
+    cti_check_lsr("FIFO vacia al inicio", 1'b0);
+    cti_check_irq("Antes de recibir", 1'b0);
+    cti_check_iir("Antes de recibir", 8'hC1);
+
+    // Un byte no alcanza el trigger. Antes de cuatro caracteres no hay CTI.
+    rda_send_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    cti_check_lsr("Un byte en FIFO", 1'b1);
+    cti_check_irq("Un byte, sin timeout", 1'b0);
+    cti_check_iir("Un byte, sin timeout", 8'hC1);
+
+    repeat (12 * 16 * int'(s.dl)) @(wb_vif.monitor_cb);
+    cti_check_irq("Un tiempo de caracter", 1'b0);
+    cti_check_iir("Antes de los cuatro caracteres", 8'hC1);
+
+    cti_wait_pending("Primer timeout");
+    cti_check_irq("CTI activa con un byte", 1'b1);
+    cti_check_iir("CTI pendiente", 8'hCC);
+
+    // A diferencia de THRE, leer IIR no limpia CTI.
+    repeat (8) @(wb_vif.monitor_cb);
+    cti_check_irq("Leer IIR no limpia CTI", 1'b1);
+    cti_check_iir("CTI sigue pendiente", 8'hCC);
+
+    cti_read_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    cti_check_lsr("FIFO vacia despues de RBR", 1'b0);
+    cti_check_irq("RBR limpia CTI", 1'b0);
+    cti_check_iir("Sin pendientes despues de RBR", 8'hC1);
+
+    // Ahora recibimos dos bytes, siempre por debajo del trigger.
+    rda_send_byte();
+    rda_send_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    cti_check_lsr("Dos bytes en FIFO", 1'b1);
+    cti_check_irq("Dos bytes sin timeout", 1'b0);
+    cti_check_iir("Dos bytes sin timeout", 8'hC1);
+
+    cti_wait_pending("Timeout con dos bytes");
+    cti_check_irq("CTI con dos bytes", 1'b1);
+    cti_check_iir("CTI con dos bytes", 8'hCC);
+
+    // Leer un byte limpia la interrupcion, pero aun queda uno en RX.
+    cti_read_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    cti_check_lsr("Queda un byte en FIFO", 1'b1);
+    cti_check_irq("RBR limpia CTI con un byte restante", 1'b0);
+    cti_check_iir("Timer reiniciado tras RBR", 8'hC1);
+
+    // Si dejamos el ultimo byte sin leer, CTI debe aparecer otra vez.
+    cti_wait_pending("Segundo timeout con un byte");
+    cti_check_irq("CTI vuelve a activarse", 1'b1);
+    cti_check_iir("CTI vuelve a activarse", 8'hCC);
+
+    cti_read_byte();
+    repeat (12) @(wb_vif.monitor_cb);
+    cti_check_lsr("FIFO vacia al final", 1'b0);
+    cti_check_irq("Fin del drenaje", 1'b0);
+    cti_check_iir("Sin interrupciones al final", 8'hC1);
+
+    // Dejamos la misma configuracion que habia antes de la prueba.
+    s.ser_payload_max      = old_payload_max;
+    s.ser_payload_tail_pct = old_payload_tail;
+    s.ser_delay_max        = old_delay_max;
+    s.ser_delay_tail_pct   = old_delay_tail;
+    s.ser_parity_err_pct   = old_parity_err;
+    s.ser_frame_err_pct    = old_frame_err;
+    s.ser_break_pct        = old_break;
+    s.ser_glitch_pct       = old_glitch;
+    s.ser_baud_out_pct     = old_baud_out;
+    write_reg(ral.regs.FCR, original_fcr);
+
+    `uvm_info("CTI_TEST", $sformatf(
+      "FIN: IIR checks=%0d, int_o checks=%0d, LSR checks=%0d, RBR leidos=%0d, errores=%0d",
+      cti_iir_checks, cti_irq_checks, cti_lsr_checks,
+      cti_rbr_reads, cti_errors), UVM_LOW)
   endtask
 
   task tx_thread();
