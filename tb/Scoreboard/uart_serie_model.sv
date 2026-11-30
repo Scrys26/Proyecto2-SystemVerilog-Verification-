@@ -9,11 +9,11 @@ class uart_serie_model extends uvm_object;
   // un ciclo antes del ack. Si la FIFO cambió hace menos que esto, un LSR distinto no es error.
   localparam realtime LSR_WINDOW = 100ns; // 5 ciclos de 20 ns
 
-  // Si el DUT saca un byte de la FIFO TX en el mismo ciclo en que se escribe THR con la FIFO
-  // llena, el byte nuevo sí entra. Los dos monitores avisan en el mismo instante pero en
-  // cualquier orden, así que una escritura "con la FIFO llena" se decide hasta ver si en este
-  // rato llega un tx_pop.
-  localparam realtime OVF_WINDOW = 50ns;
+  // Carrera entre THR y el transmisor, leída del RTL: el transmisor copia el byte del frente un
+  // ciclo antes de que tf_pop lo saque de la FIFO. Si en ese mismo ciclo se escribe THR con la
+  // FIFO llena, el byte nuevo cae encima del que ya se copió y se pierde con el pop.
+  // El monitor Wishbone avisa un ciclo después de la escritura y el de tx_pop justo en el pop,
+  // así que en el modelo ese caso es: escritura con FIFO llena y tx_pop en el mismo instante.
 
   // Un carácter recibido: el dato, sus banderas de error y si vino fuera de tolerancia (skip)
   typedef struct {
@@ -54,10 +54,13 @@ class uart_serie_model extends uvm_object;
   // de un byte que salió escondido, así que si no coincide no se cuenta como error.
   bit tx_resync;
 
-  // Escritura a THR con la FIFO llena que todavía no se decide (ver OVF_WINDOW)
+  // Escritura a THR con la FIFO llena que todavía no se decide: puede ser la de la carrera
   bit       pend_ovf;
   bit [7:0] pend_data;
   realtime  pend_time;
+
+  // Hora del último tx_pop hecho con la FIFO llena (para la carrera si el pop llega primero)
+  realtime  pop_full_time = -1.0;
 
   // Hubo un overrun y todavía no se ha leído el siguiente byte de RBR
   bit after_overrun;
@@ -81,8 +84,10 @@ class uart_serie_model extends uvm_object;
   int unsigned rx_checked;
   int unsigned rx_errors;
   int unsigned tx_overflows;
+  int unsigned tx_lost;
   int unsigned rx_overruns;
   int unsigned rx_skipped;
+  int unsigned rbr_empty_reads;
   int unsigned lsr_checked;
   int unsigned lsr_errors;
 
@@ -93,6 +98,13 @@ class uart_serie_model extends uvm_object;
   // Escritura en THR. En loopback también pasa por la FIFO TX, igual que en el DUT.
   function void write_thr(bit [7:0] data);
     resolve_ovf();
+
+    // Carrera con el pop que acaba de llegar en este mismo instante: el byte se pierde
+    if (tx_fifo.size() == FIFO_DEPTH - 1 && pop_full_time == $realtime) begin
+      lose_byte(data);
+      return;
+    end
+
     if (tx_fifo.size() < FIFO_DEPTH) begin
       tx_fifo.push_back(data);
       return;
@@ -104,10 +116,16 @@ class uart_serie_model extends uvm_object;
     pend_time = $realtime;
   endfunction
 
+  function void lose_byte(bit [7:0] data);
+    tx_lost++;
+    tx_overflows++;
+    `uvm_info("SB", $sformatf("FIFO TX llena: 0x%02h cayó encima del byte que el transmisor ya copió y se perdió", data), UVM_MEDIUM)
+  endfunction
+
   // La escritura pendiente se confirma como escritura con la FIFO llena: la especificación no
   // dice qué pasa (AMB-06). En el RTL el byte nuevo reemplaza al siguiente que iba a salir.
   function void resolve_ovf();
-    if (!pend_ovf) return;
+    if (!pend_ovf || pend_time == $realtime) return;
     pend_ovf   = 0;
     tx_fifo[0] = pend_data;
     tx_overflows++;
@@ -117,14 +135,15 @@ class uart_serie_model extends uvm_object;
   // El DUT acaba de sacar un byte de la FIFO TX para transmitirlo.
   // lcr es el formato en ese momento: en loopback dice cuántos bits van a llegar a RBR.
   function void tx_pop(bit [7:0] lcr);
-    bit late_push;
+    // Escritura con la FIFO llena en este mismo instante: es la carrera, el byte se pierde
+    if (pend_ovf && pend_time == $realtime) begin
+      pend_ovf = 0;
+      lose_byte(pend_data);
+    end
+    resolve_ovf();
 
-    // Si hay una escritura pendiente de hace muy poco, fue en el mismo ciclo que este pop:
-    // primero sale el byte y después entra el nuevo, sin reemplazar nada
-    late_push = pend_ovf && (($realtime - pend_time) <= OVF_WINDOW);
-    if (!late_push)
-      resolve_ovf();
-    pend_ovf = 0;
+    if (tx_fifo.size() == FIFO_DEPTH)
+      pop_full_time = $realtime;
 
     if (tx_fifo.size() == 0) begin
       `uvm_error("SB", "El DUT sacó un byte de la FIFO TX pero la FIFO del modelo está vacía")
@@ -138,9 +157,6 @@ class uart_serie_model extends uvm_object;
       loop_shift.push_back(tx_fifo.pop_front() & mask_of(lcr));
     else
       tx_shift.push_back(tx_fifo.pop_front());
-
-    if (late_push)
-      tx_fifo.push_back(pend_data);
   endfunction
 
   // El DUT acaba de meter un carácter en la FIFO RX. En loopback viene de la vuelta por dentro;
@@ -264,8 +280,14 @@ class uart_serie_model extends uvm_object;
     bit [7:0] expected;
 
     if (rx_fifo.size() == 0) begin
-      `uvm_error("SB", $sformatf("Se leyó 0x%02h de RBR pero no había entrado nada por srx", data))
-      rx_errors++;
+      // RBR vacío: el DUT devuelve lo que quedó en la RAM (raminfr.v:97), la spec no define el valor.
+      // Solo es error si el DUT metió un byte que el modelo no tiene.
+      if (early_push != 0) begin
+        `uvm_error("SB", $sformatf("Se leyó 0x%02h de RBR pero no había entrado nada por srx", data))
+        rx_errors++;
+      end
+      else
+        rbr_empty_reads++;
       return;
     end
 
@@ -369,6 +391,7 @@ class uart_serie_model extends uvm_object;
   // Escritura en FCR: bit 1 limpia la FIFO RX y bit 2 la TX.
   // Lo que ya se está transmitiendo sigue saliendo, por eso tx_shift no se toca.
   function void write_fcr(bit [7:0] data);
+    resolve_ovf();
     if (data[1]) begin
       rx_fifo.delete();
       rx_wait.delete();
@@ -409,8 +432,8 @@ class uart_serie_model extends uvm_object;
   // Al final de la prueba, imprime cuántos caracteres se compararon y cuántos fallaron
   function void report();
     resolve_ovf();
-    `uvm_info("SB", $sformatf("TX: %0d comparados, %0d con error, %0d escrituras con la FIFO llena", tx_checked, tx_errors, tx_overflows), UVM_LOW)
-    `uvm_info("SB", $sformatf("RX: %0d comparados, %0d con error, %0d overruns, %0d fuera de tolerancia sin comparar", rx_checked, rx_errors, rx_overruns, rx_skipped), UVM_LOW)
+    `uvm_info("SB", $sformatf("TX: %0d comparados, %0d con error, %0d escrituras con la FIFO llena (%0d perdidas en la carrera con tf_pop)", tx_checked, tx_errors, tx_overflows, tx_lost), UVM_LOW)
+    `uvm_info("SB", $sformatf("RX: %0d comparados, %0d con error, %0d overruns, %0d fuera de tolerancia sin comparar, %0d lecturas de RBR vacío", rx_checked, rx_errors, rx_overruns, rx_skipped, rbr_empty_reads), UVM_LOW)
     `uvm_info("SB", $sformatf("LSR: %0d lecturas revisadas, %0d con error", lsr_checked, lsr_errors), UVM_LOW)
 
     // Si quedaron bytes en las colas, algo se mandó y nunca llegó al otro lado

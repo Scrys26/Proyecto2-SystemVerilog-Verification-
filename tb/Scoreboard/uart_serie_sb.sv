@@ -24,6 +24,9 @@ class uart_serie_sb extends uvm_component;
   uart_ral_adapter       adapter;
   dlab0_rm_pkg::dlab0_rm regs;
 
+  // Para ver wb_rst_i: con un reset el DUT vacía todo y el modelo también
+  virtual wishB_if wb_vif;
+
   function new(string name, uvm_component parent);
     super.new(name, parent);
     wb_imp  = new("wb_imp",  this);
@@ -36,7 +39,17 @@ class uart_serie_sb extends uvm_component;
   function void build_phase(uvm_phase phase);
     super.build_phase(phase);
     model = uart_serie_model::type_id::create("model");
+    if (!uvm_config_db#(virtual wishB_if)::get(this, "", "vif", wb_vif))
+      `uvm_fatal("SB", "uart_serie_sb no encontró wishB_if")
   endfunction
+
+  // Cada subida de wb_rst_i deja el modelo como recién encendido (colas vacías, sin loopback ni break)
+  task run_phase(uvm_phase phase);
+    forever begin
+      @(posedge wb_vif.rst);
+      model.reset();
+    end
+  endtask
 
   // Si el ambiente se olvidó de pasarnos el RAL, mejor avisar antes de que arranque el tráfico
   function void start_of_simulation_phase(uvm_phase phase);
@@ -55,7 +68,8 @@ class uart_serie_sb extends uvm_component;
     if (rw.kind == UVM_READ) begin
       if (rw.addr == 0 && !lcr[7])
         model.read_rbr(rw.data[7:0]);
-      else if (rw.addr == 5)
+      // Con DLAB en 1 el RTL no limpia los errores al leer LSR (uart_regs.v:439)
+      else if (rw.addr == 5 && !lcr[7])
         model.read_lsr(rw.data[7:0]);
       return;
     end

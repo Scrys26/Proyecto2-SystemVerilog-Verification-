@@ -1,0 +1,357 @@
+// Fase extra para cerrar la cobertura de código del DUT completo.
+// Corre después de la secuencia principal y hace lo que esa secuencia no hace:
+//  - lee y escribe todos los registros con DLAB en 0 y en 1, debug y direcciones fuera de mapa
+//  - cambia DL, IER, MCR y LCR a mitad de la corrida (toggles en las dos direcciones)
+//  - apaga IER con interrupciones pendientes (condiciones "pnd && ier" de uart_regs)
+//  - espera el timeout con la FIFO vacía, lee RBR vacío, resetea las FIFOs por FCR
+//  - break largo en loopback (brc_value y BI)
+//  - reset a mitad de trama en loopback, para sacar las FSM de TX y RX de cualquier estado
+// Todo el tráfico de esta fase es en loopback: stx se queda en 1 y el monitor serie no ve tramas
+// cortadas por el reset. Los scoreboards se resetean solos al ver wb_rst_i.
+// Dueño: Diego.
+
+class uart_cov_close_vseq extends uart_main_vseq;
+  `uvm_object_utils(uart_cov_close_vseq)
+
+  int unsigned rst_count = 4;   // resets a mitad de trama por corrida
+  int unsigned cc_dl;           // divisor de esta fase (chico para que corra rápido)
+  bit [7:0]    cc_lcr;          // formato de esta fase, sin break ni DLAB
+  bit [1:0]    cc_tl;           // nivel de disparo de esta fase
+
+  function new(string name = "uart_cov_close_vseq");
+    super.new(name);
+  endfunction
+
+  task body();
+    super.body();
+
+    // PRIO_ALL termina antes del tráfico normal; ahí no agregamos nada
+    if ($test$plusargs("PRIO_ALL"))
+      return;
+
+    cov_close();
+  endtask
+
+  // ---------------------------------------------------------------- accesos crudos al bus
+
+  // Un acceso Wishbone directo. Pasa por el monitor igual que los del RAL,
+  // así que el predictor y los scoreboards lo ven.
+  task raw_access(bit [`UART_ADDR_WIDTH-1:0] adr, bit [3:0] sel, bit we,
+                  bit [31:0] dat, output bit [31:0] rdata);
+    wishB_item it = wishB_item::type_id::create("cc_it");
+
+    start_item(it, -1, p_sequencer.wb_sqr);
+    if (!it.randomize() with {
+          delay inside {[0 : 2]};
+          stb_delay inside {[cfg.wb_cfg.wb_stb_delay_min : cfg.wb_cfg.wb_stb_delay_max]};
+        })
+      `uvm_fatal("COV_CLOSE", "No se pudo aleatorizar el acceso crudo")
+    it.adr = adr;
+    it.sel = sel;
+    it.we  = we;
+    it.dat = dat;
+    finish_item(it);
+    rdata = it.dat;
+  endtask
+
+  // Byte r en el carril que usa el adaptador del RAL (big endian dentro de la palabra)
+  task byte_wr(int unsigned r, bit [7:0] v);
+    bit [31:0] dummy;
+    int k = 3 - (r % 4);
+`ifdef DATA_BUS_WIDTH_8
+    raw_access(r, 4'b0001, 1, {24'h0, v}, dummy);
+`else
+    raw_access(r, 4'b0001 << k, 1, 32'(v) << (8 * k), dummy);
+`endif
+  endtask
+
+  task byte_rd(int unsigned r, output bit [7:0] v);
+    bit [31:0] d;
+    int k = 3 - (r % 4);
+`ifdef DATA_BUS_WIDTH_8
+    raw_access(r, 4'b0001, 0, 32'h0, d);
+    v = d[7:0];
+`else
+    raw_access(r, 4'b0001 << k, 0, 32'h0, d);
+    v = 8'(d >> (8 * k));
+`endif
+  endtask
+
+  task wait_cycles(int unsigned n);
+    repeat (n) @(wb_vif.monitor_cb);
+  endtask
+
+  // Ciclos de reloj de una trama larga (12 bits) con el divisor de esta fase
+  function int unsigned frame_cycles();
+    return 16 * cc_dl * 12;
+  endfunction
+
+  // ---------------------------------------------------------------- configuración
+
+  task set_line(bit [7:0] lcr, bit [15:0] dl);
+    byte_wr(3, lcr | 8'h80);
+    byte_wr(1, dl[15:8]);
+    byte_wr(0, dl[7:0]);
+    byte_wr(3, lcr);
+  endtask
+
+  // FCR con los bits reservados al azar (toggles de wb_dat_i en ese carril)
+  task set_fcr(bit rx_rst, bit tx_rst);
+    byte_wr(2, {cc_tl, 3'($urandom), tx_rst, rx_rst, 1'b1});
+  endtask
+
+  task reconfigure();
+    cc_dl  = $urandom_range(4, 1);
+    cc_lcr = {2'b00, 6'($urandom)};
+    cc_tl  = 2'($urandom);
+    set_line(cc_lcr, cc_dl);
+    set_fcr(1, 1);
+  endtask
+
+  // Lee LSR y RBR hasta que no quede dato
+  task drain();
+    bit [7:0] v;
+    for (int i = 0; i < 40; i++) begin
+      byte_rd(5, v);
+      if (!v[0])
+        return;
+      byte_rd(0, v);
+    end
+    `uvm_warning("COV_CLOSE", "La FIFO RX no se vació en 40 lecturas")
+  endtask
+
+  // Manda n bytes en loopback y los va leyendo mientras llegan (pop y push pueden caer juntos)
+  task stream(int unsigned n);
+    bit [7:0] v;
+    int unsigned got = 0;
+    int unsigned polls = 0;
+
+    for (int i = 0; i < n; i++)
+      byte_wr(0, 8'($urandom));
+
+    while (got < n && polls < n * frame_cycles()) begin
+      byte_rd(5, v);
+      polls += 8;
+      if (v[0]) begin
+        byte_rd(0, v);
+        got++;
+      end
+    end
+    drain();
+  endtask
+
+  // ---------------------------------------------------------------- pasos
+
+  task cov_close();
+    bit [7:0] v;
+
+    `uvm_info("COV_CLOSE", "Inicia la fase de cierre de cobertura", UVM_LOW)
+
+    // Sin interrupciones mientras se cambia la línea
+    byte_wr(1, 8'h00);
+    reconfigure();
+
+    reg_sweep();
+    dl_toggle();
+    ier_mcr_toggle();
+    loop_irq();
+    fifo_resets();
+    loop_break();
+
+    for (int i = 0; i < rst_count; i++)
+      reset_mid_frame();
+
+    // Después del último reset se prueba que todo sigue funcionando
+    byte_wr(4, 8'h10);
+    byte_wr(1, 8'($urandom_range(15, 0)));
+    stream($urandom_range(6, 2));
+    byte_wr(1, 8'h00);
+    byte_wr(4, 8'h00);
+    byte_rd(6, v);
+    byte_rd(2, v);
+    wait_cycles(4 * frame_cycles());
+
+    `uvm_info("COV_CLOSE", "Terminó la fase de cierre de cobertura", UVM_LOW)
+  endtask
+
+  // Todas las direcciones con DLAB en 1 y en 0, debug y fuera de mapa
+  task reg_sweep();
+    bit [7:0]  v;
+    bit [31:0] d;
+    int unsigned order[8] = '{0, 1, 2, 3, 4, 5, 6, 7};
+
+    // Con DLAB en 1 el RTL no aplica efectos de lectura en 0, 2, 5 y 6
+    byte_wr(3, cc_lcr | 8'h80);
+    order.shuffle();
+    foreach (order[i])
+      byte_rd(order[i], v);
+    byte_wr(3, cc_lcr);
+
+    // Con DLAB en 0, incluido RBR vacío
+    order.shuffle();
+    foreach (order[i])
+      byte_rd(order[i], v);
+
+`ifndef DATA_BUS_WIDTH_8
+    // Registros de debug de 32 bits
+    raw_access(8,  4'hF, 0, 32'h0, d);
+    raw_access(12, 4'hF, 0, 32'h0, d);
+
+    // wb_adr_i[4] en 1: fuera de mapa, el DUT devuelve 0
+    repeat (4)
+      byte_rd(16 + $urandom_range(7, 0), v);
+`endif
+  endtask
+
+  // DL con la parte alta distinta de 0 y la baja al azar, y vuelta al valor de la fase
+  task dl_toggle();
+    bit [7:0] v;
+
+    byte_wr(3, cc_lcr | 8'h80);
+    byte_wr(1, 8'($urandom_range(255, 1)));
+    byte_wr(0, 8'($urandom_range(255, 0)) | 8'hE0);
+    byte_rd(0, v);
+    byte_rd(1, v);
+    byte_wr(1, 8'h00);
+    byte_wr(0, 8'(cc_dl));
+    byte_wr(3, cc_lcr);
+  endtask
+
+  // IER y MCR suben y bajan, con los bits reservados en 1
+  task ier_mcr_toggle();
+    bit [7:0] v;
+
+    byte_wr(1, 8'hFF);
+    wait_cycles(8);
+    byte_rd(2, v);
+    byte_wr(1, 8'h00);
+
+    byte_wr(4, {3'($urandom), 5'h0F});
+    wait_cycles(8);
+    byte_wr(4, {3'($urandom), 5'h1F});
+    wait_cycles(8);
+    byte_wr(4, 8'h00);
+    byte_rd(6, v);
+    byte_rd(2, v);
+  endtask
+
+  // Loopback con todas las fuentes; luego se enmascaran con interrupciones pendientes
+  task loop_irq();
+    bit [7:0] v;
+    int unsigned n = $urandom_range(12, 2);
+
+    byte_wr(4, 8'h10);
+    byte_wr(1, 8'h0F);
+
+    for (int i = 0; i < n; i++)
+      byte_wr(0, 8'($urandom));
+
+    // En loopback MCR[3:0] maneja las entradas del módem: genera MSI
+    for (int i = 0; i < n; i++) begin
+      wait_cycles(frame_cycles() / 2);
+      byte_wr(4, 8'h10 | 8'($urandom_range(15, 0)));
+    end
+    wait_cycles((n + 2) * frame_cycles());
+
+    // RDA/TI/THRE/MS pendientes: IER en 0 las borra (rama "pnd && ier")
+    byte_rd(2, v);
+    byte_wr(1, 8'h00);
+    byte_rd(2, v);
+    byte_wr(1, 8'h0F);
+    byte_rd(2, v);
+
+    drain();
+    byte_rd(0, v);  // RBR vacío
+    byte_rd(6, v);
+
+    // Timeout con la FIFO vacía y IER[0] en 1
+    wait_cycles(6 * frame_cycles());
+    byte_rd(2, v);
+    byte_wr(1, 8'h00);
+  endtask
+
+  // Reset de FIFOs por FCR: RX con datos adentro y TX a mitad de transmisión
+  task fifo_resets();
+    bit [7:0] v;
+
+    byte_wr(1, 8'h05);
+    for (int i = 0; i < 3; i++)
+      byte_wr(0, 8'($urandom));
+    wait_cycles(5 * frame_cycles());
+    set_fcr(1, 0);
+    byte_rd(5, v);
+    byte_rd(2, v);
+
+    for (int i = 0; i < 6; i++)
+      byte_wr(0, 8'($urandom));
+    wait_cycles(frame_cycles() / 2);
+    set_fcr(0, 1);
+    wait_cycles(3 * frame_cycles());
+    drain();
+    byte_wr(1, 8'h00);
+  endtask
+
+  // Break en loopback. Con caracteres largos brc_value[7] queda en 1.
+  task loop_break();
+    bit [7:0] v;
+    bit [7:0] lcr_b;
+
+    lcr_b = $urandom_range(1, 0) ? {2'b00, 2'($urandom), 4'hF}
+                                 : {2'b00, 6'($urandom)};
+    byte_wr(3, lcr_b);
+    byte_wr(1, 8'h04);
+    byte_wr(3, lcr_b | 8'h40);
+    wait_cycles(4 * frame_cycles());
+
+    // RLS pendiente: se enmascara antes de leer LSR
+    byte_rd(2, v);
+    byte_wr(1, 8'h00);
+    byte_wr(1, 8'h04);
+    byte_rd(2, v);
+
+    byte_wr(3, lcr_b);
+    wait_cycles(3 * frame_cycles());
+    drain();
+    byte_rd(5, v);
+    byte_wr(1, 8'h00);
+    byte_wr(3, cc_lcr);
+  endtask
+
+  // Reset en un momento al azar mientras hay tramas en loopback
+  task reset_mid_frame();
+    int unsigned k = $urandom_range(6, 1);
+
+    byte_wr(4, 8'h10 | 8'($urandom_range(15, 0)));
+    byte_wr(1, 8'($urandom_range(15, 0)));
+    for (int i = 0; i < k; i++)
+      byte_wr(0, 8'($urandom));
+
+    wait_cycles($urandom_range(k * frame_cycles(), 0));
+    pulse_reset();
+    reconfigure();
+  endtask
+
+  task pulse_reset();
+    uvm_reg_hw_reset_seq chk;
+
+    @(wb_vif.monitor_cb);
+    wb_vif.rst = 1'b1;
+    ral.reset_model();
+    wait_cycles($urandom_range(4, 1));
+    wb_vif.rst = 1'b0;
+    wait_cycles(3);
+
+    `uvm_info("COV_CLOSE", "Reset a mitad de trama aplicado", UVM_MEDIUM)
+
+    // Después del reset los registros deben volver a su valor inicial.
+    // MSR y DEBUG1 (que lleva MSR adentro) no se revisan: sus bits altos siguen a los pines del módem.
+    uvm_resource_db#(bit)::set({"REG::", ral.regs.MSR.get_full_name()},
+                               "NO_REG_HW_RESET_TEST", 1, this);
+    uvm_resource_db#(bit)::set({"REG::", ral.regs.DEBUG1.get_full_name()},
+                               "NO_REG_HW_RESET_TEST", 1, this);
+    chk = uvm_reg_hw_reset_seq::type_id::create("rst_chk");
+    chk.model = ral.regs;
+    chk.start(p_sequencer.wb_sqr, this);
+  endtask
+
+endclass : uart_cov_close_vseq
