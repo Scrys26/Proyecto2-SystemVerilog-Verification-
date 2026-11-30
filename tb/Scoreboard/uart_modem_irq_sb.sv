@@ -29,6 +29,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   // El modo nuevo es opcional hasta validarlo en Red Hat.
   // Por defecto se conserva el predictor de modem que ya paso MSI.
   bit irq_pred_cont;
+  bit irq_recover_prev;
   bit full_sources_stable;
   bit [15:0] dl_shadow;
   realtime last_clk_time;
@@ -64,6 +65,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   int unsigned iir_shadow_prev_checked;
   int unsigned iir_shadow_prev_match;
   int unsigned iir_shadow_prev_mismatch;
+  int unsigned iir_recovered_prev;
+  int unsigned iir_skipped_current_unstable;
+  int unsigned iir_skipped_prev_only;
   int unsigned wb_decode_fail_reads;
   int unsigned wb_debug_reads;
 
@@ -110,6 +114,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     bit ready_prev_at_read;
     bit stable_at_read;
     bit pred_valid_at_read;
+    bit recovered_prev;
   } read_info_t;
 
   read_info_t read_fifo[$];
@@ -150,6 +155,12 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     irq_pred_cont = $test$plusargs("IRQ_PRED_CONT");
     if (irq_pred_cont)
       `uvm_info("IRQ_PRED", "Predictor continuo experimental activado", UVM_LOW)
+
+    // Prueba opcional: recuperar solamente IIR inactivo y estable.
+    // El modo normal no cambia.
+    irq_recover_prev = irq_pred_cont && $test$plusargs("IRQ_RECOVER_PREV");
+    if (irq_recover_prev)
+      `uvm_info("IRQ_RECOVER", "Recuperacion estricta de IIR inactivo activada", UVM_LOW)
 
     if (!uvm_config_db#(virtual wishB_if)::get(
           this, "", "vif", wb_vif))
@@ -672,10 +683,15 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         rd.ready_prev_at_read = irq_compare_ready;
         rd.stable_at_read = full_sources_stable;
         rd.pred_valid_at_read = irq_prediction_valid;
+        rd.recovered_prev = 0;
 
         if (addr == 2) begin
           rd.expected = irq_model.predict_iir_byte();
-          rd.valid = irq_prediction_valid && irq_compare_ready;
+          // Comprobamos tanto el estado previo como la estabilidad actual.
+          // Asi no aceptamos una lectura durante una nueva transicion.
+          rd.valid = irq_prediction_valid && irq_compare_ready &&
+                     (!irq_pred_cont || ier_shadow[2:0] == 3'b000 ||
+                      full_sources_stable);
           if (!rd.valid) begin
             if (!irq_prediction_valid || !irq_history_ok || !sources_ready)
               rd.skip_flags |= SKIP_SOURCES;
@@ -689,6 +705,21 @@ class uart_modem_irq_sb extends uvm_scoreboard;
               rd.skip_flags |= SKIP_PREV_READY;
             if (rd.skip_flags == 0)
               rd.skip_flags |= SKIP_OTHER;
+
+            // No usamos el valor leido del DUT para decidir si comparar.
+            // Solo aceptamos una omision de estado anterior cuando las
+            // fuentes actuales son estables y el modelo predice IIR=C1.
+            // WB, timeout, THRE y otras exclusiones siguen activas.
+            if (irq_recover_prev &&
+                rd.skip_flags == SKIP_PREV_READY &&
+                rd.ready_prev_at_read == 1'b0 &&
+                rd.pred_valid_at_read &&
+                rd.stable_at_read &&
+                rd.expected == 8'hC1) begin
+              rd.valid = 1;
+              rd.recovered_prev = 1;
+              rd.skip_flags = 0;
+            end
           end
         end
 
@@ -903,6 +934,11 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       if (!rd.valid) begin
         iir_skipped++;
         count_iir_skip(rd.skip_flags);
+        if (irq_pred_cont && !rd.stable_at_read &&
+            rd.ier_at_read[2:0] != 0)
+          iir_skipped_current_unstable++;
+        if (rd.skip_flags == SKIP_PREV_READY)
+          iir_skipped_prev_only++;
 
         // Solo diagnosticamos las omisiones por estado anterior.
         // No se convierten en checks oficiales ni generan UVM_ERROR.
@@ -935,6 +971,12 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       end
       else begin
         iir_checks++;
+        if (rd.recovered_prev) begin
+          iir_recovered_prev++;
+          `uvm_info("IRQ_RECOVER", $sformatf(
+            "Comparacion IIR inactivo recuperada: leido=%02h esperado=%02h IER=%b",
+            value, rd.expected, rd.ier_at_read), UVM_LOW)
+        end
         if (irq_pred_cont && rd.ier_at_read[2:0] != 0)
           full_iir_checks++;
         if (rd.ier_at_read == 4'b1000) begin
@@ -1044,6 +1086,25 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         iir_shadow_prev_match,
         iir_shadow_prev_mismatch
       ), UVM_LOW)
+
+    if (irq_recover_prev)
+      `uvm_info("IRQ_RECOVER", $sformatf(
+        "Comparaciones inactivas recuperadas=%0d, IIR totales=%0d, omitidas=%0d",
+        iir_recovered_prev, iir_checks, iir_skipped
+      ), UVM_LOW)
+
+    if (irq_pred_cont)
+      `uvm_info("IRQ_FINAL", $sformatf(
+        "IIR: checks=%0d, omitidas=%0d, recuperadas=%0d, previo_solo=%0d, inestable_actual=%0d | WB DEBUG=%0d, no_decodificadas=%0d",
+        iir_checks, iir_skipped, iir_recovered_prev,
+        iir_skipped_prev_only, iir_skipped_current_unstable,
+        wb_debug_reads, wb_decode_fail_reads
+      ), UVM_LOW)
+
+    if (iir_checks + iir_skipped > iir_reads)
+      `uvm_error("IRQ_FINAL", $sformatf(
+        "Contadores IIR inconsistentes: checks=%0d omitidas=%0d leidas=%0d",
+        iir_checks, iir_skipped, iir_reads))
 
     if (msr_checks == 0)
       `uvm_warning("MODEM_IRQ_SB",
