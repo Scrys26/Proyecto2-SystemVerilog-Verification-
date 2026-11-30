@@ -17,10 +17,9 @@ class uart_base_test extends uvm_test;
     cfg = uart_env_cfg::type_id::create("cfg");
 
     // Solo el test llama los metodos que leen plusargs.
+    // uart_env_cfg ya lee los knobs de los tres agentes.
+    // No los volvemos a leer aqui.
     cfg.parse_plusargs();
-    cfg.wb_cfg.parse_plusargs();
-    cfg.ser_cfg.parse_plusargs();
-    cfg.modem_cfg.parse_plusargs();
 
     cfg.check_cfg();
     cfg.wb_cfg.check_knobs();

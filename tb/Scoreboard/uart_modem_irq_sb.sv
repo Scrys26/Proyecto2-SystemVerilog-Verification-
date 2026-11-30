@@ -18,11 +18,11 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   uart_int_model irq_model;
   uart_modem_irq_cov cov;
 
-  // Modelo serie compartido con el scoreboard de Diego.
+
   // El ambiente asigna esta referencia; no creamos un segundo modelo.
   uart_serie_model serie_model;
 
-  // El modelo serie aun no predice el timeout en cada ciclo.
+
   // Solo hacemos comparaciones completas si llega esa fuente real.
   bit timeout_source_valid;
 
