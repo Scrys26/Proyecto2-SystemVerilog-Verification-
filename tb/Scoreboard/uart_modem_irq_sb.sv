@@ -61,6 +61,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   int unsigned iir_skip_sources;
   int unsigned iir_skip_other;
   int unsigned iir_skip_prev_ready;
+  int unsigned iir_shadow_prev_checked;
+  int unsigned iir_shadow_prev_match;
+  int unsigned iir_shadow_prev_mismatch;
   int unsigned wb_decode_fail_reads;
   int unsigned wb_debug_reads;
 
@@ -900,6 +903,27 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       if (!rd.valid) begin
         iir_skipped++;
         count_iir_skip(rd.skip_flags);
+
+        // Solo diagnosticamos las omisiones por estado anterior.
+        // No se convierten en checks oficiales ni generan UVM_ERROR.
+        if (irq_pred_cont &&
+            rd.skip_flags == SKIP_PREV_READY &&
+            rd.pred_valid_at_read) begin
+          iir_shadow_prev_checked++;
+          if (value === rd.expected) begin
+            iir_shadow_prev_match++;
+            `uvm_info("IRQ_SHADOW", $sformatf(
+              "Coincide: IIR=%02h esperado=%02h IER=%b (lectura aun omitida)",
+              value, rd.expected, rd.ier_at_read), UVM_LOW)
+          end
+          else begin
+            iir_shadow_prev_mismatch++;
+            `uvm_info("IRQ_SHADOW", $sformatf(
+              "No coincide: IIR=%02h esperado=%02h IER=%b (no atribuir al DUT)",
+              value, rd.expected, rd.ier_at_read), UVM_LOW)
+          end
+        end
+
         if (irq_pred_cont && rd.ier_at_read[2:0] != 0)
           full_iir_skips++;
         `uvm_info("IRQ_SKIP", $sformatf(
@@ -1012,6 +1036,14 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       iir_skip_rx_error, iir_skip_sources, iir_skip_prev_ready,
       iir_skip_other, wb_debug_reads, wb_decode_fail_reads
     ), UVM_LOW)
+
+    if (irq_pred_cont)
+      `uvm_info("IRQ_SHADOW", $sformatf(
+        "Estado anterior solamente: probadas=%0d, coincidencias=%0d, diferencias=%0d (no cuentan como checks oficiales)",
+        iir_shadow_prev_checked,
+        iir_shadow_prev_match,
+        iir_shadow_prev_mismatch
+      ), UVM_LOW)
 
     if (msr_checks == 0)
       `uvm_warning("MODEM_IRQ_SB",
