@@ -26,6 +26,13 @@ class config_serie extends uvm_object;
   int unsigned dl_max                = 65535;
   int unsigned dl_tail_pct           = 2;
 
+  // Perfil normal: cero, rapido, medio y grande.
+  // El ultimo rango sigue siendo posible, pero sale menos seguido.
+  int unsigned dl_mid_max            = 256;
+  int unsigned dl_mid_permille       = 10;
+  int unsigned dl_far_permille       = 1;
+  bit dl_legacy_pct                  = 0;
+
   // Cuántos bytes se escriben seguidos para que el UART los transmita
   int unsigned tx_payload_max        = 32;
   int unsigned tx_payload_tail_pct   = 2;
@@ -82,9 +89,20 @@ class config_serie extends uvm_object;
 
   // El divisor tiene tres zonas: cero, el rango rápido y la cola de valores grandes
   constraint c_dl {
-    dl dist { 0                          :/ dl_zero_pct,
-              [1 : dl_max_fast]          :/ 100 - dl_zero_pct - dl_tail_pct,
-              [dl_max_fast + 1 : dl_max] :/ dl_tail_pct };
+    if (dl_legacy_pct) {
+      // El perfil viejo se usa si se pasa UART_DL_TAIL_PCT.
+      dl dist { 0                          :/ dl_zero_pct,
+                [1 : dl_max_fast]          :/ (100 - dl_zero_pct - dl_tail_pct),
+                [dl_max_fast + 1 : dl_max] :/ dl_tail_pct };
+    }
+    else {
+      // Los pesos son por REGION, no por cada valor del rango.
+      // Por defecto: 1%, 97.9%, 1%, 0.1%.
+      dl dist { 0                          :/ (10 * dl_zero_pct),
+                [1 : dl_max_fast]          :/ (1000 - 10 * dl_zero_pct - dl_mid_permille - dl_far_permille),
+                [dl_max_fast + 1 : dl_mid_max] :/ dl_mid_permille,
+                [dl_mid_max + 1 : dl_max]  :/ dl_far_permille };
+    }
   }
 
   constraint c_tx_break {
@@ -162,7 +180,20 @@ class config_serie extends uvm_object;
     read_int("UART_DL_ZERO_PCT",          dl_zero_pct);
     read_int("UART_DL_MAX_FAST",          dl_max_fast);
     read_int("UART_DL_MAX",               dl_max);
+    // Si el comando usa el knob viejo, se conserva su significado.
+    dl_legacy_pct = find_arg("UART_DL_TAIL_PCT", s);
     read_int("UART_DL_TAIL_PCT",          dl_tail_pct);
+    read_int("UART_DL_MID_MAX",           dl_mid_max);
+    read_int("UART_DL_MID_PERMILLE",      dl_mid_permille);
+    read_int("UART_DL_FAR_PERMILLE",      dl_far_permille);
+    if (dl_legacy_pct &&
+        (find_arg("UART_DL_MID_MAX", s) ||
+         find_arg("UART_DL_MID_PERMILLE", s) ||
+         find_arg("UART_DL_FAR_PERMILLE", s)))
+      `uvm_fatal("CFG", "No mezclar UART_DL_TAIL_PCT con los knobs del perfil nuevo")
+
+    knob_log.push_back($sformatf("DL perfil usado: %s",
+      dl_legacy_pct ? "porcentaje anterior" : "rapido/medio/grande en permille"));
     read_int("UART_TX_PAYLOAD_MAX",       tx_payload_max);
     read_int("UART_TX_PAYLOAD_TAIL_PCT",  tx_payload_tail_pct);
     read_int("UART_TX_BREAK_PCT",         tx_break_pct);
@@ -186,10 +217,21 @@ class config_serie extends uvm_object;
         lcr_parity_weights.sum() == 0 || fcr_tl_weights.sum() == 0)
       `uvm_fatal("CFG", "config_serie: una lista de pesos no puede ser toda 0")
 
-    if (dl_zero_pct + dl_tail_pct > 100)
-    `uvm_fatal("CFG", "config_serie: UART_DL_ZERO_PCT + UART_DL_TAIL_PCT pasa de 100")
+    if (dl_zero_pct > 100)
+      `uvm_fatal("CFG", "config_serie: UART_DL_ZERO_PCT debe estar entre 0 y 100")
     if (dl_max_fast < 1 || dl_max_fast >= dl_max || dl_max > 65535)
       `uvm_fatal("CFG", "config_serie: se necesita 1 <= UART_DL_MAX_FAST < UART_DL_MAX <= 65535")
+
+    if (dl_legacy_pct) begin
+      if (dl_tail_pct > 100 || dl_zero_pct + dl_tail_pct > 100)
+        `uvm_fatal("CFG", "config_serie: pesos DL anteriores invalidos")
+    end
+    else begin
+      if (dl_mid_max <= dl_max_fast || dl_mid_max >= dl_max)
+        `uvm_fatal("CFG", "config_serie: se necesita FAST < MID_MAX < DL_MAX")
+      if (10 * dl_zero_pct + dl_mid_permille + dl_far_permille > 1000)
+        `uvm_fatal("CFG", "config_serie: la suma de pesos DL excede 1000")
+    end
 
     if (ser_parity_err_pct + ser_frame_err_pct + ser_break_pct > 100)
       `uvm_fatal("CFG", "config_serie: los porcentajes de error de UART_SER_* suman más de 100")
