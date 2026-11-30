@@ -85,19 +85,16 @@ module tb_top;
   end
 `endif
 
-initial begin
-  // Revisamos si el tiempo simulado sigue avanzando.
-  // Solo imprimimos los primeros 30 us.
 
+initial begin
+  // Revisamos si el tiempo simulado avanza.
   repeat (30) begin
     #1000;
-
-    $display("[UART_PROGRESS] tiempo=%0t rst=%b cyc=%b stb=%b",
-             $time, wb.rst, wb.cyc, wb.stb);
-
+    $display("[UART_PROGRESS] tiempo=%0t", $time);
     $fflush();
   end
 end
+
 
 
 endmodule : tb_top
