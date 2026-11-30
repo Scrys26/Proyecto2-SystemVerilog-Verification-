@@ -69,9 +69,9 @@ class uart_serie_sb extends uvm_component;
     endcase
   endfunction
 
-  // Con break activo lo que sale no se ve en stx, así que no se compara
+  // Salió un byte de la FIFO TX del DUT; si hay break, el modelo lo descarta
   function void write_ser_pop(serie_item it);
-    if (!it.lcr[6]) model.tx_pop(it.lcr);
+    model.tx_pop(it.lcr);
   endfunction
 
   // Entró un byte a la FIFO RX del DUT: es el momento en que el carácter pasa a la FIFO del modelo

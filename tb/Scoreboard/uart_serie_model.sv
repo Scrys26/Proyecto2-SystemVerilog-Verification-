@@ -40,8 +40,13 @@ class uart_serie_model extends uvm_object;
   // MCR[4]: lo que se escribe en THR vuelve por dentro a RBR, stx se queda en 1 y srx no se usa
   bit loopback;
 
-  // LCR[6]: con break activo stx se queda en 0 y los bytes que se transmiten no se pueden ver
+  // LCR[6]: con break activo stx se queda en 0. El transmisor sigue sacando bytes de la FIFO,
+  // pero no se ven en la línea: esos bytes se pierden.
   bit tx_break;
+
+  // Se acaba de prender o quitar el break: la primera trama que aparezca puede ser el pedazo final
+  // de un byte que salió escondido, así que si no coincide no se cuenta como error.
+  bit tx_resync;
 
   // Hubo un overrun y todavía no se ha leído el siguiente byte de RBR
   bit after_overrun;
@@ -76,9 +81,6 @@ class uart_serie_model extends uvm_object;
 
   // Escritura en THR. En loopback también pasa por la FIFO TX, igual que en el DUT.
   function void write_thr(bit [7:0] data);
-    // Con break el transmisor sigue trabajando por dentro, pero en stx no se ve nada: no hay qué comparar
-    if (tx_break) return;
-
     if (tx_fifo.size() < FIFO_DEPTH) begin
       tx_fifo.push_back(data);
       return;
@@ -97,6 +99,11 @@ class uart_serie_model extends uvm_object;
     if (tx_fifo.size() == 0) begin
       `uvm_error("SB", "El DUT sacó un byte de la FIFO TX pero la FIFO del modelo está vacía")
       tx_errors++;
+      return;
+    end
+    // Con break el byte sale escondido detrás de la línea en 0: se pierde
+    if (lcr[6]) begin
+      void'(tx_fifo.pop_front());
       return;
     end
     if (loopback)
@@ -142,15 +149,27 @@ class uart_serie_model extends uvm_object;
     bit [7:0] mask;
 
     if (tx_shift.size() == 0) begin
+      if (tx_resync) begin
+        `uvm_info("SB", $sformatf("Después del break salió 0x%02h, resto de un byte escondido: no se compara", it.data), UVM_MEDIUM)
+        return;
+      end
       `uvm_error("SB", $sformatf("Salió 0x%02h por stx pero nadie había escrito en THR", it.data))
       tx_errors++;
       return;
     end
 
-    expected = tx_shift.pop_front();
-
     // Con menos de 8 bits de dato, los bits de arriba del byte no se transmiten
     mask = mask_of(it.lcr);
+
+    // Justo después del break, una trama que no coincide es el resto del byte escondido:
+    // se ignora y el byte esperado se guarda para la siguiente
+    if (tx_resync && ((it.data & mask) != (tx_shift[0] & mask))) begin
+      `uvm_info("SB", $sformatf("Después del break salió 0x%02h, resto de un byte escondido: no se compara", it.data), UVM_MEDIUM)
+      return;
+    end
+    tx_resync = 0;
+
+    expected = tx_shift.pop_front();
 
     tx_checked++;
     if ((it.data & mask) != (expected & mask)) begin
@@ -324,13 +343,13 @@ class uart_serie_model extends uvm_object;
       tx_fifo.delete();
   endfunction
 
-  // Escritura en LCR: solo interesa el bit de break. Al prenderlo, lo que estaba pendiente
-  // sale escondido detrás del break, así que se deja de esperar.
+  // Escritura en LCR: solo interesa el bit de break. La FIFO TX no cambia: lo que sale mientras
+  // dura el break se pierde en tx_pop. Si se prende a mitad de una trama, esa trama tampoco se ve.
   function void write_lcr(bit [7:0] data);
-    if (data[6] && !tx_break) begin
-      tx_fifo.delete();
+    if (data[6] != tx_break)
+      tx_resync = 1;
+    if (data[6] && !tx_break)
       tx_shift.delete();
-    end
     tx_break = data[6];
   endfunction
 
@@ -372,6 +391,7 @@ class uart_serie_model extends uvm_object;
     early_push    = 0;
     loopback      = 0;
     tx_break      = 0;
+    tx_resync     = 0;
     after_overrun = 0;
     {exp_oe, exp_pe, exp_fe, exp_bi} = '0;
     {rep_pe, rep_fe, rep_bi}         = '0;
