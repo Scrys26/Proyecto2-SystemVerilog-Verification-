@@ -41,16 +41,17 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
   // Cada bit indica una posible causa de omision de IIR.
   // Se guarda al detectar la lectura, no cuando llega su ACK.
-  localparam bit [7:0] SKIP_NO_CLOCK = 8'h01;
-  localparam bit [7:0] SKIP_BUS      = 8'h02;
-  localparam bit [7:0] SKIP_RX_EDGE  = 8'h04;
-  localparam bit [7:0] SKIP_RX_TO    = 8'h08;
-  localparam bit [7:0] SKIP_THRE     = 8'h10;
-  localparam bit [7:0] SKIP_RX_ERR   = 8'h20;
-  localparam bit [7:0] SKIP_SOURCES  = 8'h40;
-  localparam bit [7:0] SKIP_OTHER    = 8'h80;
+  localparam bit [8:0] SKIP_NO_CLOCK = 9'h001;
+  localparam bit [8:0] SKIP_BUS = 9'h002;
+  localparam bit [8:0] SKIP_RX_EDGE = 9'h004;
+  localparam bit [8:0] SKIP_RX_TO = 9'h008;
+  localparam bit [8:0] SKIP_THRE = 9'h010;
+  localparam bit [8:0] SKIP_RX_ERR = 9'h020;
+  localparam bit [8:0] SKIP_SOURCES = 9'h040;
+  localparam bit [8:0] SKIP_OTHER      = 9'h080;
+  localparam bit [8:0] SKIP_PREV_READY = 9'h100;
 
-  bit [7:0] full_skip_flags;
+  bit [8:0] full_skip_flags;
   int unsigned iir_skip_no_clock;
   int unsigned iir_skip_bus;
   int unsigned iir_skip_rx_edge;
@@ -59,7 +60,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   int unsigned iir_skip_rx_error;
   int unsigned iir_skip_sources;
   int unsigned iir_skip_other;
+  int unsigned iir_skip_prev_ready;
   int unsigned wb_decode_fail_reads;
+  int unsigned wb_debug_reads;
 
   bit irq_compare_ready;
   bit warned_partial_sources;
@@ -100,7 +103,10 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     bit [3:0] ier_at_read;
     bit [3:0] mcr_out_at_read;
     bit loopback_at_read;
-    bit [7:0] skip_flags;
+    bit [8:0] skip_flags;
+    bit ready_prev_at_read;
+    bit stable_at_read;
+    bit pred_valid_at_read;
   } read_info_t;
 
   read_info_t read_fifo[$];
@@ -207,7 +213,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     output int unsigned exp_rx_count,
     output bit exp_timeout,
     output bit stable,
-    output bit [7:0] skip_flags
+    output bit [8:0] skip_flags
   );
     realtime age_rx;
     realtime age_tx;
@@ -271,7 +277,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     end
   endfunction
 
-  function string skip_reason_text(bit [7:0] flags);
+  function string skip_reason_text(bit [8:0] flags);
     string desc;
     desc = "";
     if (flags & SKIP_NO_CLOCK) desc = {desc, "reloj/divisor "};
@@ -282,11 +288,13 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     if (flags & SKIP_RX_ERR)   desc = {desc, "error-RX-desconocido "};
     if (flags & SKIP_SOURCES)  desc = {desc, "fuentes-no-listas "};
     if (flags & SKIP_OTHER)    desc = {desc, "otra-causa "};
+    if (flags & SKIP_PREV_READY)
+      desc = {desc, "estado-anterior-no-listo "};
     return desc;
   endfunction
 
   // Un mismo acceso puede tener mas de un motivo.
-  function void count_iir_skip(bit [7:0] flags);
+  function void count_iir_skip(bit [8:0] flags);
     if (flags & SKIP_NO_CLOCK) iir_skip_no_clock++;
     if (flags & SKIP_BUS)      iir_skip_bus++;
     if (flags & SKIP_RX_EDGE)  iir_skip_rx_edge++;
@@ -295,6 +303,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     if (flags & SKIP_RX_ERR)   iir_skip_rx_error++;
     if (flags & SKIP_SOURCES)  iir_skip_sources++;
     if (flags & SKIP_OTHER)    iir_skip_other++;
+    if (flags & SKIP_PREV_READY) iir_skip_prev_ready++;
   endfunction
 
   function void reset_models();
@@ -372,6 +381,19 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     timeout_source_valid = timeout_valid;
 
     sources_ready = 1;
+  endfunction
+
+  // DEBUG1 y DEBUG2 se leen con los 4 bytes del bus habilitados.
+  function bit is_debug_read(
+    input bit [`UART_ADDR_WIDTH-1:0] bus_addr,
+    input bit [3:0] sel
+  );
+`ifdef DATA_BUS_WIDTH_8
+    return 0;
+`else
+    return sel == 4'b1111 &&
+           (int'(bus_addr) == 8 || int'(bus_addr) == 12);
+`endif
   endfunction
 
   // Obtenemos el byte del registro segun el bus.
@@ -501,7 +523,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
           int unsigned calc_rx;
           bit calc_to;
           bit calc_valid;
-          bit [7:0] calc_skip_flags;
+          bit [8:0] calc_skip_flags;
 
           predict_timed_sources(calc_lsr, calc_rx, calc_to,
                                 calc_valid, calc_skip_flags);
@@ -644,6 +666,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         rd.mcr_out_at_read = mcr_shadow[3:0];
         rd.loopback_at_read = mcr_shadow[4];
         rd.skip_flags = 0;
+        rd.ready_prev_at_read = irq_compare_ready;
+        rd.stable_at_read = full_sources_stable;
+        rd.pred_valid_at_read = irq_prediction_valid;
 
         if (addr == 2) begin
           rd.expected = irq_model.predict_iir_byte();
@@ -655,6 +680,10 @@ class uart_modem_irq_sb extends uvm_scoreboard;
               rd.skip_flags |= SKIP_SOURCES;
             if (irq_pred_cont && ier_shadow[2:0] != 0)
               rd.skip_flags |= full_skip_flags;
+            // A veces el ciclo actual ya esta estable, pero el estado
+            // de comparacion se invalido en el ciclo anterior.
+            if (!irq_compare_ready && irq_prediction_valid)
+              rd.skip_flags |= SKIP_PREV_READY;
             if (rd.skip_flags == 0)
               rd.skip_flags |= SKIP_OTHER;
           end
@@ -803,6 +832,16 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     if (t.we)
       return;
 
+    // Las lecturas DEBUG son de 32 bits; no pertenecen a la cola
+    // de lecturas IIR/MSR de 8 bits.
+    if (is_debug_read(t.adr, t.sel)) begin
+      wb_debug_reads++;
+      `uvm_info("MODEM_SB", $sformatf(
+        "Lectura DEBUG%0d reconocida: adr=0x%0h sel=0x%0h",
+        int'(t.adr) == 8 ? 1 : 2, t.adr, t.sel), UVM_HIGH)
+      return;
+    end
+
     if (!decode_byte(
           t.adr,
           t.sel,
@@ -864,9 +903,11 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         if (irq_pred_cont && rd.ier_at_read[2:0] != 0)
           full_iir_skips++;
         `uvm_info("IRQ_SKIP", $sformatf(
-          "IIR omitido: adr=0x%0h sel=0x%0h IER=%b motivos=%s (flags=%02h)",
+          "IIR omitido: adr=0x%0h sel=0x%0h IER=%b motivos=%s (flags=%03h) ready_previo=%b estable_actual=%b pred_valido=%b",
           t.adr, t.sel, rd.ier_at_read,
-          skip_reason_text(rd.skip_flags), rd.skip_flags), UVM_LOW)
+          skip_reason_text(rd.skip_flags), rd.skip_flags,
+          rd.ready_prev_at_read, rd.stable_at_read,
+          rd.pred_valid_at_read), UVM_LOW)
       end
       else begin
         iir_checks++;
@@ -965,11 +1006,11 @@ class uart_modem_irq_sb extends uvm_scoreboard;
       ), UVM_LOW)
 
     `uvm_info("IRQ_DIAG", $sformatf(
-      "IIR omitidas=%0d: reloj/divisor=%0d, WB=%0d, cambio_RX=%0d, timeout_RX=%0d, THRE=%0d, RX_desconocido=%0d, fuentes=%0d, otras=%0d | lecturas_WB_no_decodificadas=%0d (una lectura puede tener varios motivos)",
+      "IIR omitidas=%0d: reloj/divisor=%0d, WB=%0d, cambio_RX=%0d, timeout_RX=%0d, THRE=%0d, RX_desconocido=%0d, fuentes=%0d, previo_no_listo=%0d, otras=%0d | DEBUG_32b=%0d, lecturas_WB_invalidas=%0d (una lectura puede tener varios motivos)",
       iir_skipped, iir_skip_no_clock, iir_skip_bus,
       iir_skip_rx_edge, iir_skip_rx_timeout, iir_skip_thre,
-      iir_skip_rx_error, iir_skip_sources, iir_skip_other,
-      wb_decode_fail_reads
+      iir_skip_rx_error, iir_skip_sources, iir_skip_prev_ready,
+      iir_skip_other, wb_debug_reads, wb_decode_fail_reads
     ), UVM_LOW)
 
     if (msr_checks == 0)
