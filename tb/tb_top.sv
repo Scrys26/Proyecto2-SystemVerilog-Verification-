@@ -84,14 +84,20 @@ module tb_top;
     $fsdbDumpvars(0, tb_top);
   end
 `endif
+
 initial begin
-  if ($test$plusargs("UART_PROGRESS")) begin
-    forever begin
-      #100000;
-      $display("[UART_PROGRESS] tiempo=%0t", $time);
-      $fflush;
-    end
+  // Revisamos si el tiempo simulado sigue avanzando.
+  // Solo imprimimos los primeros 30 us.
+
+  repeat (30) begin
+    #1000;
+
+    $display("[UART_PROGRESS] tiempo=%0t rst=%b cyc=%b stb=%b",
+             $time, wb.rst, wb.cyc, wb.stb);
+
+    $fflush();
   end
 end
+
 
 endmodule : tb_top
