@@ -38,6 +38,29 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   int unsigned full_iir_checks;
   int unsigned full_int_checks;
   int unsigned full_iir_skips;
+
+  // Cada bit indica una posible causa de omision de IIR.
+  // Se guarda al detectar la lectura, no cuando llega su ACK.
+  localparam bit [7:0] SKIP_NO_CLOCK = 8'h01;
+  localparam bit [7:0] SKIP_BUS      = 8'h02;
+  localparam bit [7:0] SKIP_RX_EDGE  = 8'h04;
+  localparam bit [7:0] SKIP_RX_TO    = 8'h08;
+  localparam bit [7:0] SKIP_THRE     = 8'h10;
+  localparam bit [7:0] SKIP_RX_ERR   = 8'h20;
+  localparam bit [7:0] SKIP_SOURCES  = 8'h40;
+  localparam bit [7:0] SKIP_OTHER    = 8'h80;
+
+  bit [7:0] full_skip_flags;
+  int unsigned iir_skip_no_clock;
+  int unsigned iir_skip_bus;
+  int unsigned iir_skip_rx_edge;
+  int unsigned iir_skip_rx_timeout;
+  int unsigned iir_skip_thre;
+  int unsigned iir_skip_rx_error;
+  int unsigned iir_skip_sources;
+  int unsigned iir_skip_other;
+  int unsigned wb_decode_fail_reads;
+
   bit irq_compare_ready;
   bit warned_partial_sources;
   int unsigned iir_modem_checks;
@@ -77,6 +100,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     bit [3:0] ier_at_read;
     bit [3:0] mcr_out_at_read;
     bit loopback_at_read;
+    bit [7:0] skip_flags;
   } read_info_t;
 
   read_info_t read_fifo[$];
@@ -182,7 +206,8 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     output bit [7:0] exp_lsr,
     output int unsigned exp_rx_count,
     output bit exp_timeout,
-    output bit stable
+    output bit stable,
+    output bit [7:0] skip_flags
   );
     realtime age_rx;
     realtime age_tx;
@@ -194,9 +219,12 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     exp_rx_count = serie_model.rx_level();
     exp_timeout = 0;
     stable = 0;
+    skip_flags = 0;
 
-    if (clk_period <= 0.0 || dl_shadow == 0)
+    if (clk_period <= 0.0 || dl_shadow == 0) begin
+      skip_flags |= SKIP_NO_CLOCK;
       return;
+    end
 
     age_rx = $realtime - serie_model.last_rx_change;
     age_tx = $realtime - last_thr_write_time;
@@ -215,23 +243,58 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     // No comparamos alrededor de cambios de fuente. El RTL registra
     // las causas y el IIR con varios flancos de diferencia.
     stable = 1;
-    if (($realtime - last_bus_access_time) < margin)
+    if (($realtime - last_bus_access_time) < margin) begin
       stable = 0;
-    if (serie_model.last_rx_change != 0.0 && age_rx < margin)
+      skip_flags |= SKIP_BUS;
+    end
+    if (serie_model.last_rx_change != 0.0 && age_rx < margin) begin
       stable = 0;
+      skip_flags |= SKIP_RX_EDGE;
+    end
     if (exp_rx_count != 0 &&
         age_rx + margin >= timeout_time &&
-        age_rx <= timeout_time + margin)
+        age_rx <= timeout_time + margin) begin
       stable = 0;
+      skip_flags |= SKIP_RX_TO;
+    end
     if (last_thr_write_time != 0.0 &&
         age_tx + margin >= thre_time &&
-        age_tx <= thre_time + margin)
+        age_tx <= thre_time + margin) begin
       stable = 0;
+      skip_flags |= SKIP_THRE;
+    end
 
-    // Si hay una trama fuera de tolerancia, sus bits de error no son
-    // predecibles y el modelo serie ya la marca como desconocida.
-    if (serie_model.err_unknown && ier_shadow[2])
+    // Una trama fuera de tolerancia no permite predecir RLS con certeza.
+    if (serie_model.err_unknown && ier_shadow[2]) begin
       stable = 0;
+      skip_flags |= SKIP_RX_ERR;
+    end
+  endfunction
+
+  function string skip_reason_text(bit [7:0] flags);
+    string desc;
+    desc = "";
+    if (flags & SKIP_NO_CLOCK) desc = {desc, "reloj/divisor "};
+    if (flags & SKIP_BUS)      desc = {desc, "acceso-WB-reciente "};
+    if (flags & SKIP_RX_EDGE)  desc = {desc, "cambio-RX-reciente "};
+    if (flags & SKIP_RX_TO)    desc = {desc, "limite-timeout-RX "};
+    if (flags & SKIP_THRE)     desc = {desc, "limite-THRE "};
+    if (flags & SKIP_RX_ERR)   desc = {desc, "error-RX-desconocido "};
+    if (flags & SKIP_SOURCES)  desc = {desc, "fuentes-no-listas "};
+    if (flags & SKIP_OTHER)    desc = {desc, "otra-causa "};
+    return desc;
+  endfunction
+
+  // Un mismo acceso puede tener mas de un motivo.
+  function void count_iir_skip(bit [7:0] flags);
+    if (flags & SKIP_NO_CLOCK) iir_skip_no_clock++;
+    if (flags & SKIP_BUS)      iir_skip_bus++;
+    if (flags & SKIP_RX_EDGE)  iir_skip_rx_edge++;
+    if (flags & SKIP_RX_TO)    iir_skip_rx_timeout++;
+    if (flags & SKIP_THRE)     iir_skip_thre++;
+    if (flags & SKIP_RX_ERR)   iir_skip_rx_error++;
+    if (flags & SKIP_SOURCES)  iir_skip_sources++;
+    if (flags & SKIP_OTHER)    iir_skip_other++;
   endfunction
 
   function void reset_models();
@@ -248,6 +311,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     last_thr_write_time = 0.0;
     last_bus_access_time = 0.0;
     full_sources_stable = 0;
+    full_skip_flags = 0;
 
     cov.reset_tracking();
 
@@ -437,9 +501,12 @@ class uart_modem_irq_sb extends uvm_scoreboard;
           int unsigned calc_rx;
           bit calc_to;
           bit calc_valid;
+          bit [7:0] calc_skip_flags;
 
-          predict_timed_sources(calc_lsr, calc_rx, calc_to, calc_valid);
+          predict_timed_sources(calc_lsr, calc_rx, calc_to,
+                                calc_valid, calc_skip_flags);
           full_sources_stable = calc_valid;
+          full_skip_flags = calc_skip_flags;
           provide_irq_sources(calc_lsr, calc_rx, calc_to, 1'b1);
         end
         else begin
@@ -576,10 +643,21 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         rd.ier_at_read = ier_shadow;
         rd.mcr_out_at_read = mcr_shadow[3:0];
         rd.loopback_at_read = mcr_shadow[4];
+        rd.skip_flags = 0;
 
         if (addr == 2) begin
           rd.expected = irq_model.predict_iir_byte();
           rd.valid = irq_prediction_valid && irq_compare_ready;
+          if (!rd.valid) begin
+            if (!irq_prediction_valid || !irq_history_ok || !sources_ready)
+              rd.skip_flags |= SKIP_SOURCES;
+            if (!timeout_source_valid && ier_shadow[2:0] != 0)
+              rd.skip_flags |= SKIP_SOURCES;
+            if (irq_pred_cont && ier_shadow[2:0] != 0)
+              rd.skip_flags |= full_skip_flags;
+            if (rd.skip_flags == 0)
+              rd.skip_flags |= SKIP_OTHER;
+          end
         end
 
         if (addr == 6) begin
@@ -732,8 +810,10 @@ class uart_modem_irq_sb extends uvm_scoreboard;
           addr,
           value)) begin
 
-      `uvm_warning("MODEM_SB",
-        "No se pudo decodificar la lectura")
+      wb_decode_fail_reads++;
+      `uvm_warning("MODEM_SB", $sformatf(
+        "Lectura no decodificada: adr=0x%0h sel=0x%0h dat=0x%0h (se espera un solo byte habilitado)",
+        t.adr, t.sel, t.dat))
       return;
     end
 
@@ -780,8 +860,13 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
       if (!rd.valid) begin
         iir_skipped++;
+        count_iir_skip(rd.skip_flags);
         if (irq_pred_cont && rd.ier_at_read[2:0] != 0)
           full_iir_skips++;
+        `uvm_info("IRQ_SKIP", $sformatf(
+          "IIR omitido: adr=0x%0h sel=0x%0h IER=%b motivos=%s (flags=%02h)",
+          t.adr, t.sel, rd.ier_at_read,
+          skip_reason_text(rd.skip_flags), rd.skip_flags), UVM_LOW)
       end
       else begin
         iir_checks++;
@@ -878,6 +963,14 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         "Continuo RX/THRE/RLS: IIR checks=%0d, omitidas=%0d, int_o checks=%0d (solo muestras estables)",
         full_iir_checks, full_iir_skips, full_int_checks
       ), UVM_LOW)
+
+    `uvm_info("IRQ_DIAG", $sformatf(
+      "IIR omitidas=%0d: reloj/divisor=%0d, WB=%0d, cambio_RX=%0d, timeout_RX=%0d, THRE=%0d, RX_desconocido=%0d, fuentes=%0d, otras=%0d | lecturas_WB_no_decodificadas=%0d (una lectura puede tener varios motivos)",
+      iir_skipped, iir_skip_no_clock, iir_skip_bus,
+      iir_skip_rx_edge, iir_skip_rx_timeout, iir_skip_thre,
+      iir_skip_rx_error, iir_skip_sources, iir_skip_other,
+      wb_decode_fail_reads
+    ), UVM_LOW)
 
     if (msr_checks == 0)
       `uvm_warning("MODEM_IRQ_SB",
