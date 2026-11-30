@@ -1,7 +1,4 @@
-// Modelo de referencia de la línea serie, compara lo que se escribe en THR con lo que sale por stx. Y lo que entra por srx con lo que se lee en RBR.
-// Lo usa el scoreboard, cada función se llama cuando un monitor reporta algo.
-// Versión 2: las dos FIFOs tienen 16 posiciones como en el DUT, y se modela el loopback y la limpieza de FIFOs por FCR.
-// También lleva el LSR esperado (DR, OE, PE, FE, BI) y lo revisa cada vez que se lee.
+
 
 class uart_serie_model extends uvm_object;
   `uvm_object_utils(uart_serie_model)
@@ -113,6 +110,14 @@ class uart_serie_model extends uvm_object;
   function void rx_push();
     rx_char_t c;
     if (loopback) begin
+      // En loopback, break mantiene serial_in en cero.
+      // El receptor puede guardar un byte 00 con BI=1 sin un TX normal.
+      if (tx_break) begin
+        c = '{data: 8'h00, pe: 1'b0, fe: 1'b0, bi: 1'b1, skip: 1'b0};
+        rx_in(c);
+        `uvm_info("SB", "Break en loopback: se espera 00 con BI=1", UVM_LOW)
+        return;
+      end
       if (loop_shift.size() == 0) begin
         `uvm_error("SB", "En loopback entró un byte a la FIFO RX sin que saliera ninguno de la FIFO TX")
         rx_errors++;
