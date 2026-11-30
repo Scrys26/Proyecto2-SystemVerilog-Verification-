@@ -87,17 +87,6 @@ module tb_top;
 
 
 
-initial begin
-  // Revisamos que la simulacion siga avanzando.
-  forever begin
-    #10000;
-
-    $display("[UART_PROGRESS] tiempo=%0t", $time);
-    $fflush();
-  end
-end
-
-
 
 
 endmodule : tb_top
