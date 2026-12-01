@@ -60,6 +60,10 @@ cov_hier.cfg:
 	echo "-tree tb_top.dut.u_uart_sva" >> $@
 	echo "-tree tb_top.dut.u_uart_serie_sva" >> $@
 	echo "-tree tb_top.dut.u_uart_modem_sva" >> $@
+	echo "-node tb_top.dut.regs.receiver.toc_value" >> $@
+	echo "-node tb_top.dut.regs.receiver.brc_value" >> $@
+	echo "-node tb_top.dut.regs.receiver.rbit_in" >> $@
+	echo "-node tb_top.dut.regs.block_value" >> $@
 
 cov:
 	urg -full64 -dir simv.vdb -dbname merged -report cov_report -format both

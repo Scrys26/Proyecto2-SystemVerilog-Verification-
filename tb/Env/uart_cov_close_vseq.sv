@@ -77,6 +77,16 @@ class uart_cov_close_vseq extends uart_main_vseq;
 `endif
   endtask
 
+  // Lecturas de los dos registros de debug de 32 bits: muestran LSR, IER, IIR, LCR, MSR,
+  // FCR, MCR, niveles de FIFO y estados de las FSM en el momento de la lectura.
+  task debug_reads();
+`ifndef DATA_BUS_WIDTH_8
+    bit [31:0] d;
+    raw_access(8,  4'hF, 0, 32'h0, d);
+    raw_access(12, 4'hF, 0, 32'h0, d);
+`endif
+  endtask
+
   task wait_cycles(int unsigned n);
     repeat (n) @(wb_vif.monitor_cb);
   endtask
@@ -173,6 +183,9 @@ class uart_cov_close_vseq extends uart_main_vseq;
     for (int i = 0; i < rst_count; i++)
       reset_mid_frame();
 
+    for (int i = 0; i < 4; i++)
+      reset_at_pop();
+
     // Después del último reset se prueba que todo sigue funcionando
     byte_wr(4, 8'h10);
     byte_wr(1, 8'($urandom_range(15, 0)));
@@ -235,6 +248,7 @@ class uart_cov_close_vseq extends uart_main_vseq;
 
     byte_wr(1, 8'hFF);
     wait_cycles(8);
+    debug_reads();
     byte_rd(2, v);
     byte_wr(1, 8'h00);
 
@@ -264,10 +278,12 @@ class uart_cov_close_vseq extends uart_main_vseq;
       byte_wr(4, 8'h10 | 8'($urandom_range(15, 0)));
     end
     wait_cycles((n + 2) * frame_cycles());
+    debug_reads();
 
     // RDA/TI/THRE/MS pendientes: IER en 0 las borra (rama "pnd && ier")
     byte_rd(2, v);
     byte_wr(1, 8'h00);
+    debug_reads();
     byte_rd(2, v);
     byte_wr(1, 8'h0F);
     byte_rd(2, v);
@@ -290,6 +306,7 @@ class uart_cov_close_vseq extends uart_main_vseq;
     for (int i = 0; i < 3; i++)
       byte_wr(0, 8'($urandom));
     wait_cycles(5 * frame_cycles());
+    debug_reads();
     set_fcr(1, 0);
     byte_rd(5, v);
     byte_rd(2, v);
@@ -314,6 +331,7 @@ class uart_cov_close_vseq extends uart_main_vseq;
     byte_wr(1, 8'h04);
     byte_wr(3, lcr_b | 8'h40);
     wait_cycles(4 * frame_cycles());
+    debug_reads();
 
     // RLS pendiente: se enmascara antes de leer LSR
     byte_rd(2, v);
@@ -343,10 +361,26 @@ class uart_cov_close_vseq extends uart_main_vseq;
     reconfigure();
   endtask
 
-  task pulse_reset();
+  // Reset justo después de escribir THR con DL=1: el transmisor pasa por s_pop_byte
+  // un solo ciclo, así que se prueba con 0 a 3 ciclos de espera para caer en él.
+  task reset_at_pop();
+    int unsigned k = $urandom_range(3, 0);
+
+    cc_dl = 1;
+    set_line(cc_lcr, 1);
+    byte_wr(4, 8'h10);
+    byte_wr(0, 8'($urandom));
+    if (k != 0)
+      wait_cycles(k);
+    pulse_reset(0);
+    reconfigure();
+  endtask
+
+  task pulse_reset(bit sync = 1);
     uvm_reg_hw_reset_seq chk;
 
-    @(wb_vif.monitor_cb);
+    if (sync)
+      @(wb_vif.monitor_cb);
     wb_vif.rst = 1'b1;
     ral.reset_model();
     wait_cycles($urandom_range(4, 1));
