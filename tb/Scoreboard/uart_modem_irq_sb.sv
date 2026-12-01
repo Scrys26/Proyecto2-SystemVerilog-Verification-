@@ -72,6 +72,13 @@ class uart_modem_irq_sb extends uvm_scoreboard;
   int unsigned wb_debug_reads;
 
   bit irq_compare_ready;
+
+  // Ciclos sin comparar int_o/IIR después de escribir IER. Con una interrupción
+  // pendiente, el DUT tarda 1-2 ciclos en bajar int_o (ier, *_int_pnd e int_o son
+  // registros) y el momento exacto respecto al ack no es fijo. Ver uart_regs.v:807-845.
+  localparam int unsigned IER_SETTLE_CYCLES = 4;
+  int unsigned ier_settle;
+  int unsigned ier_settle_skips;
   bit warned_partial_sources;
   int unsigned iir_modem_checks;
   int unsigned iir_modem_pending_checks;
@@ -344,6 +351,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     warned_sources = 0;
     timeout_source_valid = 0;
     irq_compare_ready = 0;
+    ier_settle = 0;
     warned_partial_sources = 0;
 
     wb_qualified_prev = 0;
@@ -465,6 +473,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         if (!lcr_shadow[7]) begin
           ier_shadow = value[3:0];
           irq_model.set_ier(ier_shadow);
+          ier_settle = IER_SETTLE_CYCLES;
           // Recalculamos la validez desde el siguiente ciclo.
           irq_compare_ready = 0;
 
@@ -529,6 +538,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
         continue;
       end
 
+      if (ier_settle != 0)
+        ier_settle--;
+
       // El modo normal conserva las fuentes que ya validamos para MSI.
       // El modo nuevo calcula las fuentes de RX y THRE desde el modelo.
       if (!sources_ready) begin
@@ -557,7 +569,10 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
       // Revisamos int_o con la prediccion registrada previamente.
       // En el modo nuevo omitimos los flancos cercanos a cambios.
-      if (irq_prediction_valid && irq_compare_ready &&
+      if (ier_settle != 0 && irq_prediction_valid)
+        ier_settle_skips++;
+
+      if (irq_prediction_valid && irq_compare_ready && ier_settle == 0 &&
           (!irq_pred_cont || ier_shadow[2:0] == 0 || full_sources_stable)) begin
         int_checks++;
         if (irq_pred_cont && ier_shadow[2:0] != 0)
@@ -690,6 +705,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
           // Comprobamos tanto el estado previo como la estabilidad actual.
           // Asi no aceptamos una lectura durante una nueva transicion.
           rd.valid = irq_prediction_valid && irq_compare_ready &&
+                     ier_settle == 0 &&
                      (!irq_pred_cont || ier_shadow[2:0] == 3'b000 ||
                       full_sources_stable);
           if (!rd.valid) begin
@@ -711,6 +727,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
             // fuentes actuales son estables y el modelo predice IIR=C1.
             // WB, timeout, THRE y otras exclusiones siguen activas.
             if (irq_recover_prev &&
+                ier_settle == 0 &&
                 rd.skip_flags == SKIP_PREV_READY &&
                 rd.ready_prev_at_read == 1'b0 &&
                 rd.pred_valid_at_read &&
@@ -1040,6 +1057,9 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
   function void report_phase(uvm_phase phase);
     super.report_phase(phase);
+
+    `uvm_info("MODEM_IRQ_SB", $sformatf(
+      "int_o sin comparar por escritura de IER: %0d ciclos", ier_settle_skips), UVM_LOW)
 
     `uvm_info("MODEM_IRQ_SB",
       $sformatf(
