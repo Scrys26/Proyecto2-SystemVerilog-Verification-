@@ -6,15 +6,12 @@ class uart_env_cfg extends uvm_object;
   config_serie ser_cfg;
   config_mod modem_cfg;
 
-  int unsigned modem_steps = 20;
-
   int unsigned cfg_txn_min = 20;
   int unsigned cfg_txn_max = 200;
 
   int unsigned sw_mode_weights[3] = '{1, 1, 1};
   int unsigned sw_poll_max = 100;
   int unsigned sw_poll_tail_pct = 2;
-  int unsigned sw_lsr_check_max = 4;
   int unsigned sw_service_delay_max = 8;
   int unsigned sw_service_tail_pct = 2;
   int unsigned sw_drain_max = 16;
@@ -27,6 +24,11 @@ class uart_env_cfg extends uvm_object;
 
   int unsigned rst_en = 0;
   int unsigned rst_pct = 10;
+
+  // Modos del scoreboard de interrupciones (Randy): predictor continuo de RX/THRE/RLS
+  // y recuperación de IIR inactivo. Apagados por defecto.
+  int unsigned int_pred_cont_en = 0;
+  int unsigned int_recover_prev_en = 0;
 
   string knob_trace[$];
 
@@ -68,7 +70,6 @@ class uart_env_cfg extends uvm_object;
 
     read_int("UART_SW_POLL_MAX", sw_poll_max);
     read_int("UART_SW_POLL_TAIL_PCT", sw_poll_tail_pct);
-    read_int("UART_SW_LSR_CHECK_MAX", sw_lsr_check_max);
     read_int("UART_SW_SERVICE_DELAY_MAX", sw_service_delay_max);
     read_int("UART_SW_SERVICE_TAIL_PCT", sw_service_tail_pct);
     read_int("UART_SW_DRAIN_MAX", sw_drain_max);
@@ -81,6 +82,9 @@ class uart_env_cfg extends uvm_object;
 
     read_int("UART_RST_EN", rst_en);
     read_int("UART_RST_PCT", rst_pct);
+
+    read_int("UART_INT_PRED_CONT_EN", int_pred_cont_en);
+    read_int("UART_INT_RECOVER_PREV_EN", int_recover_prev_en);
 
     // Cada agente lee sus propios knobs.
     wb_cfg.parse_plusargs();
@@ -153,9 +157,15 @@ class uart_env_cfg extends uvm_object;
       `uvm_fatal("ENV_CFG",
         "UART_SW_DRAIN_MAX fuera de 1..16")
 
+    if (int_recover_prev_en && !int_pred_cont_en)
+      `uvm_fatal("ENV_CFG",
+        "UART_INT_RECOVER_PREV_EN necesita UART_INT_PRED_CONT_EN=1")
+
     if (reg_bitbash_en > 1 ||
         reg_access_en > 1 ||
-        rst_en > 1)
+        rst_en > 1 ||
+        int_pred_cont_en > 1 ||
+        int_recover_prev_en > 1)
       `uvm_fatal("ENV_CFG",
         "Un habilitador debe valer 0 o 1")
   endfunction
@@ -163,10 +173,6 @@ class uart_env_cfg extends uvm_object;
   function void report_knobs();
     foreach (knob_trace[i])
       `uvm_info("KNOBS", knob_trace[i], UVM_LOW)
-
-    `uvm_info("KNOBS",
-      $sformatf("modem_steps=%0d (default interno)", modem_steps),
-      UVM_LOW)
   endfunction
 
 endclass : uart_env_cfg

@@ -28,6 +28,7 @@ class uart_modem_irq_sb extends uvm_scoreboard;
 
   // El modo nuevo es opcional hasta validarlo en Red Hat.
   // Por defecto se conserva el predictor de modem que ya paso MSI.
+  uart_env_cfg env_cfg;
   bit irq_pred_cont;
   bit irq_recover_prev;
   bit full_sources_stable;
@@ -159,13 +160,17 @@ class uart_modem_irq_sb extends uvm_scoreboard;
     msr_model = uart_msr_model::type_id::create("msr_model");
     irq_model = uart_int_model::type_id::create("irq_model");
     cov = uart_modem_irq_cov::type_id::create("cov");
-    irq_pred_cont = $test$plusargs("IRQ_PRED_CONT");
+    // Los modos salen de knobs del cfg (+UART_INT_PRED_CONT_EN, +UART_INT_RECOVER_PREV_EN)
+    if (!uvm_config_db#(uart_env_cfg)::get(this, "", "uart_env_cfg", env_cfg))
+      `uvm_fatal("MODEM_SB", "No se encontro uart_env_cfg")
+
+    irq_pred_cont = env_cfg.int_pred_cont_en;
     if (irq_pred_cont)
       `uvm_info("IRQ_PRED", "Predictor continuo experimental activado", UVM_LOW)
 
     // Prueba opcional: recuperar solamente IIR inactivo y estable.
     // El modo normal no cambia.
-    irq_recover_prev = irq_pred_cont && $test$plusargs("IRQ_RECOVER_PREV");
+    irq_recover_prev = env_cfg.int_recover_prev_en;
     if (irq_recover_prev)
       `uvm_info("IRQ_RECOVER", "Recuperacion estricta de IIR inactivo activada", UVM_LOW)
 

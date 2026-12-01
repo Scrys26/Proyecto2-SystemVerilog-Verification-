@@ -34,8 +34,9 @@ class uart_base_test extends uvm_test;
     cfg.ser_cfg.report_knobs();
     cfg.modem_cfg.report_knobs();
 
+    // env* para que el ambiente y el scoreboard de interrupciones lo obtengan con ::get
     uvm_config_db#(uart_env_cfg)::set(
-      this, "env", "uart_env_cfg", cfg);
+      this, "env*", "uart_env_cfg", cfg);
 
     uvm_config_db#(config_wishB)::set(
       this, "env.wb_agt*", "config_wishB", cfg.wb_cfg);
@@ -118,7 +119,6 @@ class uart_base_test extends uvm_test;
         "UART_WB_DELAY_TAIL_PCT",
         "UART_WB_STB_DELAY_MIN",
         "UART_WB_STB_DELAY_MAX",
-        "UART_WB_SEL_WEIGHTS",
         "UART_SER_PAYLOAD_MAX",
         "UART_SER_PAYLOAD_TAIL_PCT",
         "UART_SER_DELAY_MAX",
@@ -131,9 +131,11 @@ class uart_base_test extends uvm_test;
         "UART_SER_BAUD_OUT_PCT",
         "UART_MODEM_DELAY_MAX",
         "UART_MODEM_CHANGE_PCT",
+        "UART_MODEM_DELAY_TAIL_PCT",
+        "UART_INT_PRED_CONT_EN",
+        "UART_INT_RECOVER_PREV_EN",
         "UART_SW_POLL_MAX",
         "UART_SW_POLL_TAIL_PCT",
-        "UART_SW_LSR_CHECK_MAX",
         "UART_SW_SERVICE_DELAY_MAX",
         "UART_SW_SERVICE_TAIL_PCT",
         "UART_SW_DRAIN_MAX",
