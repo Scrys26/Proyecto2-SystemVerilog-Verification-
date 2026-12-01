@@ -75,7 +75,7 @@ class uart_serie_sb extends uvm_component;
     end
 
     case (rw.addr)
-      0: if (!lcr[7]) model.write_thr(rw.data[7:0]);
+      // THR no se toca aquí: la FIFO TX del modelo sigue a tf_push del DUT (write_ser_pop)
       2: model.write_fcr(rw.data[7:0]);
       3: model.write_lcr(rw.data[7:0]);
       4: model.write_mcr(rw.data[7:0]);
@@ -85,7 +85,7 @@ class uart_serie_sb extends uvm_component;
 
   // Salió un byte de la FIFO TX del DUT; si hay break, el modelo lo descarta
   function void write_ser_pop(serie_item it);
-    model.tx_pop(it.lcr);
+    model.tx_cycle(it.fifo_push, it.data, it.fifo_pop, it.lcr);
   endfunction
 
   // Entró un byte a la FIFO RX del DUT: es el momento en que el carácter pasa a la FIFO del modelo

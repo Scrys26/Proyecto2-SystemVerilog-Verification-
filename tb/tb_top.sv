@@ -69,6 +69,8 @@ module tb_top;
   // Señales internas para el modelo serie: cuándo sale un byte de la FIFO TX y cuándo entra uno a la FIFO RX
   assign serie_line.tx_pop  = dut.regs.transmitter.tf_pop;
   assign serie_line.rx_push = dut.regs.rf_push_pulse;
+  assign serie_line.tx_push      = dut.regs.tf_push;
+  assign serie_line.tx_push_data = dut.regs.wb_dat_i;
 
   initial begin
     uvm_config_db#(virtual wishB_if)::set(null, "uvm_test_top*", "vif", wishB_bus);

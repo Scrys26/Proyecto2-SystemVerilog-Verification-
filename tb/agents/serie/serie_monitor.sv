@@ -133,14 +133,34 @@ class serie_monitor extends uvm_monitor;
   task watch_fifo();
     serie_item it;
     bit        pulse;
+    bit        push, pop;
+    bit        last_push;
     forever begin
       @(vif.mon_cb);
-      pulse = (dir == SER_DIR_TX) ? vif.mon_cb.tx_pop : vif.mon_cb.rx_push;
-      if (pulse === 1'b1) begin
-        it     = serie_item::type_id::create("fifo");
-        it.dir = dir;
-        it.lcr = regs.LCR.get_mirrored_value();
-        fifo_ap.write(it);
+      if (dir == SER_DIR_RX) begin
+        pulse = vif.mon_cb.rx_push;
+        if (pulse === 1'b1) begin
+          it     = serie_item::type_id::create("fifo");
+          it.dir = dir;
+          it.lcr = regs.LCR.get_mirrored_value();
+          fifo_ap.write(it);
+        end
+      end
+      else begin
+        // TX: push y pop del mismo flanco van juntos. Después de un push se avisa también el
+        // ciclo siguiente aunque no pase nada, porque ahí se decide la escritura con la FIFO llena.
+        push = (vif.mon_cb.tx_push === 1'b1);
+        pop  = (vif.mon_cb.tx_pop  === 1'b1);
+        if (push || pop || last_push) begin
+          it           = serie_item::type_id::create("fifo");
+          it.dir       = dir;
+          it.lcr       = regs.LCR.get_mirrored_value();
+          it.fifo_push = push;
+          it.fifo_pop  = pop;
+          it.data      = vif.mon_cb.tx_push_data;
+          fifo_ap.write(it);
+        end
+        last_push = push;
       end
     end
   endtask

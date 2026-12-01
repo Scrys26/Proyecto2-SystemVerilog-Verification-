@@ -25,6 +25,8 @@ class serie_item extends uvm_sequence_item; // lo usa el monitor para decir en q
   // Lo que llena el monitor
   serie_dir_e  dir;
   bit          pe, fe, bi;
+  // Solo en los avisos de la FIFO TX: en ese flanco entró un byte (push, con data) y/o salió uno (pop)
+  bit          fifo_push, fifo_pop;
 
   // Las restricciones leen sus perillas de aquí. La secuencia lo asigna antes de sortear.
   config_serie cfg;

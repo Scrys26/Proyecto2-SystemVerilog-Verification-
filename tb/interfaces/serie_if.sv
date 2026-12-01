@@ -11,6 +11,10 @@ interface serie_if (input logic clk);
   // Hacen falta porque en loopback esos bytes nunca pasan por stx ni srx.
   logic tx_pop;
   logic rx_push;
+  // tx_push: entra un byte a la FIFO TX (tf_push del RTL) con su dato. Se miran en el mismo
+  // flanco que tx_pop, así el modelo sabe el orden exacto entre escritura y pop.
+  logic       tx_push;
+  logic [7:0] tx_push_data;
 
   clocking drv_cb @(posedge clk);
     default input #1step output #1;
@@ -20,7 +24,7 @@ interface serie_if (input logic clk);
 
   clocking mon_cb @(posedge clk);
     default input #1step;
-    input stx, srx, baud, tx_pop, rx_push;
+    input stx, srx, baud, tx_pop, rx_push, tx_push, tx_push_data;
   endclocking
 
   modport drv (clocking drv_cb);

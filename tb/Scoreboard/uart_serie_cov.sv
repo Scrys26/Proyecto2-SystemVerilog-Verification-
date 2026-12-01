@@ -260,6 +260,7 @@ class uart_serie_cov extends uvm_component;
 
   // Salió un byte de la FIFO TX. Si quedó vacía, terminó la ráfaga.
   function void write_cov_pop(serie_item it);
+    if (!it.fifo_pop) return;
     if (tx_cnt > 0) tx_cnt--;
     if (tx_cnt == 0 && tx_burst > 0) begin
       cg_traffic.sample(SRC_TXB, tx_burst, tx_burst_max, 0, 0, 0, 0);
