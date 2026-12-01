@@ -8,7 +8,7 @@ EVERY="${REG_CHECKPOINT:-25}"
 OUT="${REG_OUT:-regresion_200_bash}"
 CSV="$OUT/resultados.csv"
 CURVE="$OUT/curva_cobertura.csv"
-TEST=uart_base_test
+TEST="${REG_TEST:-uart_base_test}"
 
 if [[ ! "$START" =~ ^[0-9]+$ || ! "$COUNT" =~ ^[0-9]+$ || ! "$LIMIT" =~ ^[0-9]+$ || ! "$EVERY" =~ ^[0-9]+$ ]] || (( COUNT < 1 || LIMIT < 1 || EVERY < 1 )); then
   echo 'Uso: FRESH_COV=1 REG_TIMEOUT=240 bash regresion_200_solo_bash.sh [primera_semilla] [cantidad]' >&2
