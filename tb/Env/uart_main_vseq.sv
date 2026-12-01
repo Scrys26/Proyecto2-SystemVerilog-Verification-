@@ -64,6 +64,7 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     bit [7:0] mcr;
     int unsigned total_weight;
     int unsigned choice;
+    uart_episode_e ep;
 
     if (p_sequencer == null || p_sequencer.cfg == null ||
         p_sequencer.ral == null || p_sequencer.wb_sqr == null ||
@@ -158,61 +159,39 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     write_reg(ral.regs.IER, ier);
     write_reg(ral.regs.MCR, mcr);
 
-    // Ejecuta todas las prioridades en una sola corrida opcional.
-    // No afecta el comportamiento normal de uart_base_test.
-    if ($test$plusargs("PRIO_ALL")) begin
-      if (mcr[4] || lcr[6])
-        `uvm_fatal("PRIO_ALL", "Usar sin loopback MCR ni break TX")
-      prio_all_test(fcr, lcr, ier);
-      return;
+    // Episodio dirigido: lo fija UART_EPISODE; en RANDOM sale del IER sorteado.
+    // Corre antes de los hilos de trafico.
+    ep = cfg.episode;
+    if (ep == EP_RANDOM)
+      ep = episode_from_ier(ier[3:0]);
+
+    `uvm_info("MAIN_VSEQ", $sformatf("Episodio=%s", ep.name()), UVM_LOW)
+
+    if (ep != EP_NONE &&
+        (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 || lcr[6] || mcr[4])) begin
+      if (cfg.episode != EP_RANDOM)
+        `uvm_fatal("MAIN_VSEQ", $sformatf(
+          "%s requiere DL=1..32, sin break y sin loopback", ep.name()))
+      `uvm_warning("MAIN_VSEQ", $sformatf(
+        "%s omitido: requiere DL=1..32, sin break y sin loopback", ep.name()))
+      ep = EP_NONE;
     end
 
-    // Esta prueba dirigida corre antes de iniciar los hilos de trafico.
-    // Solo se activa cuando THRE es la unica fuente habilitada.
-    if (ier[3:0] == 4'b0010) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("THRE_TEST",
-          "THRE dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+    case (ep)
+      EP_THRE:          thre_directed_test();
+      EP_RDA_CTI: begin
+                        rda_directed_test(fcr);
+                        cti_directed_test(fcr);
       end
-      else
-        thre_directed_test();
-    end
-
-    // Probamos RDA antes del trafico concurrente, solo con IER[0].
-    if (ier[3:0] == 4'b0001) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("RDA_TEST",
-          "RDA dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+      EP_RLS:           rls_directed_test(fcr, lcr);
+      EP_PRIO_RLS_THRE: prio_rls_thre_test(fcr, lcr);
+      EP_PRIO_ALL: begin
+        // La suite completa termina la corrida, sin trafico aleatorio.
+        prio_all_test(fcr, lcr, ier);
+        return;
       end
-      else begin
-        rda_directed_test(fcr);
-        cti_directed_test(fcr);
-      end
-    end
-
-    // Probamos los errores de recepcion con IER[2] como unica fuente.
-    if (ier[3:0] == 4'b0100) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("RLS_TEST",
-          "RLS omitido: requiere DL=1..32, sin break TX y sin loopback")
-      end
-      else
-        rls_directed_test(fcr, lcr);
-    end
-
-    // Cuando RLS y THRE estan habilitadas, comprobamos su prioridad.
-    if (ier[3:0] == 4'b0110) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("PRIO_TEST",
-          "Prioridad RLS/THRE omitida: requiere DL=1..32, sin break y sin loopback")
-      end
-      else
-        prio_rls_thre_test(fcr, lcr);
-    end
+      default: ;
+    endcase
 
     traffic_done = 0;
 
@@ -240,6 +219,17 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     `uvm_info("MAIN_VSEQ",
       "Terminaron los hilos y el cierre del UART", UVM_LOW)
   endtask
+
+  // En modo RANDOM, cada episodio corre solo si IER quedo con su unica combinacion.
+  function uart_episode_e episode_from_ier(bit [3:0] ier_bits);
+    case (ier_bits)
+      4'b0010: return EP_THRE;
+      4'b0001: return EP_RDA_CTI;
+      4'b0100: return EP_RLS;
+      4'b0110: return EP_PRIO_RLS_THRE;
+      default: return EP_NONE;
+    endcase
+  endfunction
 
   task write_reg(uvm_reg rg, uvm_reg_data_t value);
     uvm_status_e st;
@@ -857,7 +847,7 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     bit found;
 
     found = 0;
-    for (int unsigned i = 0; i < 7 * 12 * 16 * 8; i++) begin
+    for (int unsigned i = 0; i < 7 * 12 * 16 * int'(cfg.ep_dl); i++) begin
       @(wb_vif.monitor_cb);
       if (irq_vif.mon_cb.int_o === 1'b1) begin
         found = 1;
@@ -959,9 +949,9 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     s.ser_baud_out_pct     = 0;
 
     // Un divisor un poco mayor evita errores por redondeo del tiempo de bit.
-    ral.write_dl(16'd8, st, this);
+    ral.write_dl(16'(cfg.ep_dl), st, this);
     if (st != UVM_IS_OK)
-      `uvm_fatal("RLS_TEST", "No se pudo poner DL=8")
+      `uvm_fatal("RLS_TEST", "No se pudo poner DL=UART_EP_DL")
 
     rls_run_case("Paridad", 8'h1B, SER_PARITY_ERR, 3'b001);
     rls_run_case("Trama",   8'h03, SER_FRAME_ERR,  3'b010);
@@ -1072,10 +1062,10 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     s.ser_baud_out_pct     = 0;
 
     // FCR=47 habilita FIFO y usa trigger 4; 8E1 para paridad.
-    // DL=8 ya fue utilizado con exito en la prueba RLS individual.
-    ral.write_dl(16'd8, st, this);
+    // Mismo divisor que la prueba RLS individual (UART_EP_DL).
+    ral.write_dl(16'(cfg.ep_dl), st, this);
     if (st != UVM_IS_OK)
-      `uvm_fatal("PRIO_TEST", "No se pudo configurar DL=8")
+      `uvm_fatal("PRIO_TEST", "No se pudo configurar DL=UART_EP_DL")
     write_reg(ral.regs.LCR, 8'h1B);
     write_reg(ral.regs.FCR, 8'h47);
     repeat (20) @(wb_vif.monitor_cb);
@@ -1231,9 +1221,9 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     uvm_status_e st;
     uvm_reg_data_t data;
     write_reg(ral.regs.IER, 8'h00);
-    ral.write_dl(16'd8, st, this);
+    ral.write_dl(16'(cfg.ep_dl), st, this);
     if (st != UVM_IS_OK)
-      `uvm_fatal("PRIO_ALL", "No se pudo fijar DL=8")
+      `uvm_fatal("PRIO_ALL", "No se pudo fijar DL=UART_EP_DL")
     write_reg(ral.regs.FCR, 8'h47);
     write_reg(ral.regs.LCR, 8'h1B);
     ral.regs.LSR.read(st, data, .parent(this));
@@ -1274,7 +1264,7 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
 
   // El timeout es de cuatro caracteres; siete dejan margen de sobra.
   task pa_wait_timeout();
-    repeat (7 * 12 * 16 * 8) @(wb_vif.monitor_cb);
+    repeat (7 * 12 * 16 * int'(cfg.ep_dl)) @(wb_vif.monitor_cb);
   endtask
 
   function void pa_case_done(string label_name, int unsigned errors_before);
@@ -1333,10 +1323,10 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     pa_cases_ok = 0;
     `uvm_info("PRIO_ALL", "Iniciando 7 pruebas de prioridad", UVM_LOW)
 
-    // Usamos DL=8 para que las tramas con errores sean estables.
-    ral.write_dl(16'd8, st, this);
+    // Usamos UART_EP_DL para que las tramas con errores sean estables.
+    ral.write_dl(16'(cfg.ep_dl), st, this);
     if (st != UVM_IS_OK)
-      `uvm_fatal("PRIO_ALL", "No se pudo configurar DL=8")
+      `uvm_fatal("PRIO_ALL", "No se pudo configurar DL=UART_EP_DL")
     write_reg(ral.regs.LCR, 8'h1B);
 
     // 1. RLS > THRE, reutilizando la prueba dirigida ya aprobada.

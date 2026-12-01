@@ -260,6 +260,14 @@ bajar objeción
 |CE-10|Break de transmisión frecuente|tx_break_100.args|+UART_TX_BREAK_PCT=100|cg_line_cfg.cp_tx_break|10|
 |CE-11|DL = 1 (el más rápido)|dl_fastest.args|+UART_DL_MAX_FAST=1 +UART_DL_ZERO_PCT=0|cg_div.cp_dl (zona rápida)|10|
 |CE-12|Explorar la cola de DL|dl_tail.args|+UART_DL_TAIL_PCT=100|cg_div.cp_dl (cola)|10|
+|CE-13|Episodio THRE: pendiente, reconocida por IIR y por escritura de THR|ep_thre.args|+UART_EPISODE=THRE|cg_int.cp_iir_id[THRE]|10|
+|CE-14|Episodio RDA y CTI con trigger de 4 bytes|ep_rda_cti.args|+UART_EPISODE=RDA_CTI|cg_int.cp_iir_id[RDA, TIMEOUT]|10|
+|CE-15|Episodio RLS: paridad, trama y break|ep_rls.args|+UART_EPISODE=RLS|cg_int.cp_iir_id[RLS]; cg_err|10|
+|CE-16|Episodio de prioridad RLS sobre THRE|ep_prio_rls_thre.args|+UART_EPISODE=PRIO_RLS_THRE|cg_int (prioridad RLS > THRE)|10|
+|CE-17|Episodio con las 7 combinaciones de prioridad (sin trafico aleatorio)|ep_prio_all.args|+UART_EPISODE=PRIO_ALL|cg_int (todas las prioridades, MSI)|5|
+|CE-18|Predictor continuo de IIR en el scoreboard (experimental)|irq_pred_cont.args|+UART_IRQ_PRED_CONT_EN=1|Comparacion de IIR con RLS, RDA, THRE y CTI habilitadas|20|
+
+Los episodios (CE-13 a CE-17) fijan en `uart_env_cfg` los knobs que los provocan: `UART_IER_WEIGHTS` con la combinacion del episodio, `UART_MCR_LOOPBACK_PCT=0`, `UART_TX_BREAK_PCT=0` y DL entre 1 y 32. RLS, PRIO_RLS_THRE y PRIO_ALL usan el divisor `UART_EP_DL` (8 por defecto). Con `UART_EPISODE=RANDOM` (default) cada episodio sigue siendo alcanzable cuando el IER sorteado coincide con su combinacion.
 
 # 9. Arquitectura del ambiente
 

@@ -26,7 +26,7 @@ class uart_cov_close_vseq extends uart_main_vseq;
     super.body();
 
     // PRIO_ALL termina antes del tráfico normal; ahí no agregamos nada
-    if ($test$plusargs("PRIO_ALL"))
+    if (cfg.episode == EP_PRIO_ALL)
       return;
 
     cov_close();

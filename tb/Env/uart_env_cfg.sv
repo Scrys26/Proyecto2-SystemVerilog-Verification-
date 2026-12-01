@@ -1,3 +1,8 @@
+// Episodios dirigidos de interrupciones. Se eligen con +UART_EPISODE=<nombre>.
+// EP_RANDOM: el episodio sale del IER sorteado (comportamiento por defecto).
+// EP_NONE: solo trafico aleatorio, sin episodio.
+typedef enum {EP_RANDOM, EP_NONE, EP_THRE, EP_RDA_CTI, EP_RLS,
+              EP_PRIO_RLS_THRE, EP_PRIO_ALL} uart_episode_e;
 
 class uart_env_cfg extends uvm_object;
   `uvm_object_utils(uart_env_cfg)
@@ -27,6 +32,14 @@ class uart_env_cfg extends uvm_object;
 
   int unsigned rst_en = 0;
   int unsigned rst_pct = 10;
+
+  // Episodio dirigido y divisor que usan RLS, PRIO y PRIO_ALL.
+  uart_episode_e episode = EP_RANDOM;
+  int unsigned ep_dl = 8;
+
+  // Predictor continuo de IIR en el scoreboard (experimental).
+  int unsigned irq_pred_cont_en = 0;
+  int unsigned irq_recover_prev_en = 0;
 
   string knob_trace[$];
 
@@ -82,12 +95,78 @@ class uart_env_cfg extends uvm_object;
     read_int("UART_RST_EN", rst_en);
     read_int("UART_RST_PCT", rst_pct);
 
+    read_episode();
+    read_int("UART_EP_DL", ep_dl);
+    read_int("UART_IRQ_PRED_CONT_EN", irq_pred_cont_en);
+    read_int("UART_IRQ_RECOVER_PREV_EN", irq_recover_prev_en);
+
     // Cada agente lee sus propios knobs.
     wb_cfg.parse_plusargs();
     ser_cfg.parse_plusargs();
     modem_cfg.parse_plusargs();
 
+    // El episodio va despues de los agentes: ajusta sus knobs.
+    apply_episode();
+
     check_cfg();
+  endfunction
+
+  function void read_episode();
+    uvm_cmdline_processor clp;
+    string s;
+    bit found;
+
+    clp = uvm_cmdline_processor::get_inst();
+    found = clp.get_arg_value("+UART_EPISODE=", s) != 0;
+
+    if (found) begin
+      case (s)
+        "RANDOM":        episode = EP_RANDOM;
+        "NONE":          episode = EP_NONE;
+        "THRE":          episode = EP_THRE;
+        "RDA_CTI":       episode = EP_RDA_CTI;
+        "RLS":           episode = EP_RLS;
+        "PRIO_RLS_THRE": episode = EP_PRIO_RLS_THRE;
+        "PRIO_ALL":      episode = EP_PRIO_ALL;
+        default:
+          `uvm_fatal("ENV_CFG", {"UART_EPISODE desconocido: ", s,
+            " (RANDOM, NONE, THRE, RDA_CTI, RLS, PRIO_RLS_THRE, PRIO_ALL)"})
+      endcase
+    end
+
+    log_knob("UART_EPISODE", episode.name(), found);
+  endfunction
+
+  // Cada episodio fija los knobs que lo provocan. En RANDOM y NONE no cambia nada.
+  // Todos piden: sin loopback, sin break TX y DL entre 1 y 32.
+  function void apply_episode();
+    bit [3:0] ier;
+
+    case (episode)
+      EP_THRE:          ier = 4'b0010;
+      EP_RDA_CTI:       ier = 4'b0001;
+      EP_RLS:           ier = 4'b0100;
+      EP_PRIO_RLS_THRE: ier = 4'b0110;
+      EP_PRIO_ALL:      ier = 4'b0000;  // la suite programa IER en cada caso
+      default:          return;
+    endcase
+
+    foreach (modem_cfg.ier_weights[i])
+      modem_cfg.ier_weights[i] = ier[i] ? 100 : 0;
+
+    modem_cfg.mcr_loopback_pct = 0;
+    ser_cfg.tx_break_pct       = 0;
+
+    ser_cfg.dl_legacy_pct   = 0;
+    ser_cfg.dl_zero_pct     = 0;
+    ser_cfg.dl_mid_permille = 0;
+    ser_cfg.dl_far_permille = 0;
+    if (ser_cfg.dl_max_fast > 32)
+      ser_cfg.dl_max_fast = 32;
+
+    log_knob("EPISODE_FIJA", $sformatf(
+      "ier_weights=%p mcr_loopback_pct=0 tx_break_pct=0 dl=1..%0d",
+      modem_cfg.ier_weights, ser_cfg.dl_max_fast), 1'b1);
   endfunction
 
   function void read_int(string name, ref int unsigned field);
@@ -153,9 +232,18 @@ class uart_env_cfg extends uvm_object;
       `uvm_fatal("ENV_CFG",
         "UART_SW_DRAIN_MAX fuera de 1..16")
 
+    if (ep_dl < 1 || ep_dl > 256)
+      `uvm_fatal("ENV_CFG", "UART_EP_DL fuera de 1..256")
+
+    if (irq_recover_prev_en && !irq_pred_cont_en)
+      `uvm_fatal("ENV_CFG",
+        "UART_IRQ_RECOVER_PREV_EN necesita UART_IRQ_PRED_CONT_EN=1")
+
     if (reg_bitbash_en > 1 ||
         reg_access_en > 1 ||
-        rst_en > 1)
+        rst_en > 1 ||
+        irq_pred_cont_en > 1 ||
+        irq_recover_prev_en > 1)
       `uvm_fatal("ENV_CFG",
         "Un habilitador debe valer 0 o 1")
   endfunction

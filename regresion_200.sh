@@ -9,6 +9,8 @@ OUT="${REG_OUT:-regresion_200_bash}"
 CSV="$OUT/resultados.csv"
 CURVE="$OUT/curva_cobertura.csv"
 TEST="${REG_TEST:-uart_base_test}"
+# Plusargs extra para todas las semillas, ej. REG_ARGS="-f tests/ep_thre.args"
+RUN_ARGS="${REG_ARGS:-}"
 
 if [[ ! "$START" =~ ^[0-9]+$ || ! "$COUNT" =~ ^[0-9]+$ || ! "$LIMIT" =~ ^[0-9]+$ || ! "$EVERY" =~ ^[0-9]+$ ]] || (( COUNT < 1 || LIMIT < 1 || EVERY < 1 )); then
   echo 'Uso: FRESH_COV=1 REG_TIMEOUT=240 bash regresion_200_solo_bash.sh [primera_semilla] [cantidad]' >&2
@@ -59,7 +61,7 @@ if [[ ! -f "$CSV" || ! -x ./simv || ! -d simv.vdb ]]; then
   exit 2
 fi
 
-DRY=$(make -n run TEST="$TEST" SEED="$START" ARGS='' 2>&1 || true)
+DRY=$(make -n run TEST="$TEST" SEED="$START" ARGS="$RUN_ARGS" 2>&1 || true)
 if [[ "$DRY" != *'-cm_name'* || "$DRY" != *'-cm '* ]]; then
   echo 'El Makefile no parece habilitar -cm y -cm_name en make run.' >&2
   echo "$DRY" >&2
@@ -152,7 +154,7 @@ for ((seed=START; seed<=END_SEED; seed++)); do
   echo "===== ALEATORIA $seed / $END_SEED ====="
   begin=$SECONDS
   timeout --signal=TERM --kill-after=10s "${LIMIT}s" \
-    make run TEST="$TEST" SEED="$seed" ARGS='' > "$stdout" 2>&1
+    make run TEST="$TEST" SEED="$seed" ARGS="$RUN_ARGS" > "$stdout" 2>&1
   rc=$?
   elapsed=$((SECONDS - begin))
 

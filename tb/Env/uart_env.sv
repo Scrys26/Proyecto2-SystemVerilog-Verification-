@@ -52,6 +52,10 @@ class uart_env extends uvm_env;
     modem_irq_sb = uart_modem_irq_sb::type_id::create(
       "modem_irq_sb", this);
 
+    // Se asignan antes del build_phase del scoreboard, que corre despues de este.
+    modem_irq_sb.irq_pred_cont    = cfg.irq_pred_cont_en;
+    modem_irq_sb.irq_recover_prev = cfg.irq_recover_prev_en;
+
     ser_sb = uart_serie_sb::type_id::create("ser_sb", this);
     ser_cov = uart_serie_cov::type_id::create("ser_cov", this);
     reg_cov = uart_reg_cov::type_id::create("reg_cov", this);
