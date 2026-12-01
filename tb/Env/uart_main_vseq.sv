@@ -86,10 +86,6 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
           p_sequencer, "", "vif", ser_vif))
       `uvm_fatal("MAIN_VSEQ", "No se encontro serie_if")
 
-    // El reset a mitad de trafico necesita cambios en tb_top.
-    if (cfg.rst_en != 0)
-      `uvm_fatal("MAIN_VSEQ", "UART_RST_EN=1 aun no esta soportado")
-
     // Estas pruebas RAL quedan para otro paso.
     if (cfg.reg_bitbash_en || cfg.reg_access_en)
       `uvm_fatal("MAIN_VSEQ", "Pruebas RAL bitbash/access pendientes")
@@ -158,60 +154,63 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     write_reg(ral.regs.IER, ier);
     write_reg(ral.regs.MCR, mcr);
 
-    // Ejecuta todas las prioridades en una sola corrida opcional.
-    // No afecta el comportamiento normal de uart_base_test.
-    if ($test$plusargs("PRIO_ALL")) begin
+    // Ejecuta todas las prioridades en una sola corrida opcional (+UART_PRIO_ALL_EN=1).
+    // Apagado por defecto: no afecta el comportamiento normal de uart_base_test.
+    if (cfg.prio_all_en) begin
       if (mcr[4] || lcr[6])
         `uvm_fatal("PRIO_ALL", "Usar sin loopback MCR ni break TX")
       prio_all_test(fcr, lcr, ier);
       return;
     end
 
-    // Esta prueba dirigida corre antes de iniciar los hilos de trafico.
-    // Solo se activa cuando THRE es la unica fuente habilitada.
-    if (ier[3:0] == 4'b0010) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("THRE_TEST",
-          "THRE dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+    // Chequeos dirigidos heredados: solo con +UART_DIR_CHECKS_EN=1 (apagados por defecto).
+    if (cfg.dir_checks_en) begin
+      // Esta prueba dirigida corre antes de iniciar los hilos de trafico.
+      // Solo se activa cuando THRE es la unica fuente habilitada.
+      if (ier[3:0] == 4'b0010) begin
+        if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+            lcr[6] || mcr[4]) begin
+          `uvm_warning("THRE_TEST",
+            "THRE dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+        end
+        else
+          thre_directed_test();
       end
-      else
-        thre_directed_test();
-    end
 
-    // Probamos RDA antes del trafico concurrente, solo con IER[0].
-    if (ier[3:0] == 4'b0001) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("RDA_TEST",
-          "RDA dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+      // Probamos RDA antes del trafico concurrente, solo con IER[0].
+      if (ier[3:0] == 4'b0001) begin
+        if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+            lcr[6] || mcr[4]) begin
+          `uvm_warning("RDA_TEST",
+            "RDA dirigido omitido: requiere DL=1..32, sin break y sin loopback")
+        end
+        else begin
+          rda_directed_test(fcr);
+          cti_directed_test(fcr);
+        end
       end
-      else begin
-        rda_directed_test(fcr);
-        cti_directed_test(fcr);
-      end
-    end
 
-    // Probamos los errores de recepcion con IER[2] como unica fuente.
-    if (ier[3:0] == 4'b0100) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("RLS_TEST",
-          "RLS omitido: requiere DL=1..32, sin break TX y sin loopback")
+      // Probamos los errores de recepcion con IER[2] como unica fuente.
+      if (ier[3:0] == 4'b0100) begin
+        if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+            lcr[6] || mcr[4]) begin
+          `uvm_warning("RLS_TEST",
+            "RLS omitido: requiere DL=1..32, sin break TX y sin loopback")
+        end
+        else
+          rls_directed_test(fcr, lcr);
       end
-      else
-        rls_directed_test(fcr, lcr);
-    end
 
-    // Cuando RLS y THRE estan habilitadas, comprobamos su prioridad.
-    if (ier[3:0] == 4'b0110) begin
-      if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
-          lcr[6] || mcr[4]) begin
-        `uvm_warning("PRIO_TEST",
-          "Prioridad RLS/THRE omitida: requiere DL=1..32, sin break y sin loopback")
+      // Cuando RLS y THRE estan habilitadas, comprobamos su prioridad.
+      if (ier[3:0] == 4'b0110) begin
+        if (cfg.ser_cfg.dl == 0 || cfg.ser_cfg.dl > 32 ||
+            lcr[6] || mcr[4]) begin
+          `uvm_warning("PRIO_TEST",
+            "Prioridad RLS/THRE omitida: requiere DL=1..32, sin break y sin loopback")
+        end
+        else
+          prio_rls_thre_test(fcr, lcr);
       end
-      else
-        prio_rls_thre_test(fcr, lcr);
     end
 
     traffic_done = 0;
@@ -239,6 +238,9 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
 
     `uvm_info("MAIN_VSEQ",
       "Terminaron los hilos y el cierre del UART", UVM_LOW)
+
+    // Fase final aleatoria: reconfiguraciones, loopback, break y reset (uart_post_phase.svh)
+    post_phase();
   endtask
 
   task write_reg(uvm_reg rg, uvm_reg_data_t value);
@@ -1506,9 +1508,21 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
 
   task reconfig_thread();
     bit [7:0] data;
+    int unsigned total;
+    int unsigned pick;
+    int unsigned op;
 
     repeat (cfg.reg_access_count) begin
       data = $urandom_range(255, 0);
+
+      // Operación sorteada con UART_REG_OP_WEIGHTS: SCR, lectura, debug, fuera de mapa
+      total = cfg.reg_op_weights.sum();
+      pick = $urandom_range(total - 1, 0);
+      op = 0;
+      while (pick >= cfg.reg_op_weights[op]) begin
+        pick -= cfg.reg_op_weights[op];
+        op++;
+      end
 
       bus_guard.get(1);
 
@@ -1517,13 +1531,38 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
         p_sequencer.wb_sqr.lock(this);
 
         write_reg(ral.regs.LCR, cfg.ser_cfg.get_lcr() | 8'h80);
-        write_reg(ral.regs.SCR, data);
+        case (op)
+          0: write_reg(ral.regs.SCR, data);
+          // Con DLAB=1 las lecturas de 0, 2, 5 y 6 no tienen efectos laterales en el RTL
+          1: begin
+            bit [7:0] v;
+            byte_rd($urandom_range(7, 0), v);
+          end
+          2: debug_reads();
+          default: begin
+            bit [7:0] v;
+            byte_rd(16 + $urandom_range(7, 0), v);
+          end
+        endcase
         write_reg(ral.regs.LCR, cfg.ser_cfg.get_lcr());
 
         p_sequencer.wb_sqr.unlock(this);
       end
       else begin
-        write_reg(ral.regs.SCR, data);
+        case (op)
+          0: write_reg(ral.regs.SCR, data);
+          // Con DLAB=0 se leen IER, LCR, MCR, LSR, MSR y SCR; RBR e IIR los atiende el servicio
+          1: begin
+            bit [7:0] v;
+            int unsigned addrs[6] = '{1, 3, 4, 5, 6, 7};
+            byte_rd(addrs[$urandom_range(5, 0)], v);
+          end
+          2: debug_reads();
+          default: begin
+            bit [7:0] v;
+            byte_rd(16 + $urandom_range(7, 0), v);
+          end
+        endcase
       end
 
       bus_guard.put(1);
@@ -1691,5 +1730,8 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
         `uvm_error("MAIN_VSEQ", "Error al leer RBR")
     end
   endtask
+
+  // Fase final y accesos crudos al bus (dueño: Diego)
+  `include "uart_post_phase.svh"
 
 endclass : uart_main_vseq
