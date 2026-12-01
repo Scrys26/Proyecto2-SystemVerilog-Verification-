@@ -37,13 +37,20 @@ VCS_OPTS := -full64 -sverilog -ntb_opts uvm-1.2 \
             -top tb_top \
             -l comp.log
 
+# CASE=nombre agrega -f tests/nombre.args y lo pone en el nombre del log y de la base de cobertura.
+CASE  ?=
+ifneq ($(CASE),)
+  ARGS += -f tests/$(CASE).args
+endif
+RUN_ID := $(TEST)$(if $(CASE),_$(CASE))_$(SEED)
+
 SIMV_OPTS := +UVM_TESTNAME=$(TEST) +ntb_random_seed=$(SEED) \
-             -cm $(COV_TYPES) -cm_name $(TEST)_$(SEED) \
+             -cm $(COV_TYPES) -cm_name $(RUN_ID) \
              +UVM_VERBOSITY=$(VERB) \
              $(ARGS) \
-             -l run_$(TEST)_$(SEED).log
+             -l run_$(RUN_ID).log
 
-.PHONY: all comp run cov verdi clean
+.PHONY: all comp run casos cov verdi clean
 
 all: comp run
 
@@ -52,6 +59,21 @@ comp: cov_hier.cfg
 
 run:
 	./simv $(SIMV_OPTS)
+
+# Casos de esquina: uart_base_test con cada tests/*.args y SEEDS semillas.
+#   make casos SEEDS=10                     todos los casos
+#   make casos CASOS="dl_zero loopback_on"  solo algunos
+SEEDS ?= 10
+CASOS ?= $(basename $(notdir $(wildcard tests/*.args)))
+
+casos:
+	@for c in $(CASOS); do \
+	  for s in $$(seq 1 $(SEEDS)); do \
+	    $(MAKE) --no-print-directory run TEST=uart_base_test CASE=$$c SEED=$$s > /dev/null 2>&1; \
+	    printf '%-20s semilla %-3s %s\n' $$c $$s \
+	      "$$(grep -hE '^UVM_(ERROR|FATAL) *:' run_uart_base_test_$${c}_$$s.log | tr -s ' ' | tr '\n' ' ')"; \
+	  done; \
+	done
 
 # Solo el DUT cuenta para la cobertura de código. Las aserciones van con bind dentro de uart_top,
 # así que se sacan aparte: son del ambiente, no del diseño.
