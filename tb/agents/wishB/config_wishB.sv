@@ -19,9 +19,8 @@ class config_wishB extends uvm_object;
   int unsigned wb_stb_delay_min  = 1;
   int unsigned wb_stb_delay_max  = 3;
 
-  // Orden byte de la dirección N[1:0] = 0, 1, 2, 3 (sel = 1000, 0100, 0010, 0001 del rtl
-  // uart_wb.v:293-298).
-  int unsigned wb_sel_weights[4] = '{1, 1, 1, 1};
+  // wb_sel_i no es knob: con el RAL el carril sale de la dirección (adaptador, uart_wb.v:293-298)
+  // y DEBUG1/DEBUG2 usan 4'b1111. Se cubre con cg_reg_rst (addr x sel).
 
   string knob_trace[$];
 
@@ -36,11 +35,9 @@ class config_wishB extends uvm_object;
     wb_delay_tail_pct = read_int("UART_WB_DELAY_TAIL_PCT",     wb_delay_tail_pct);
     wb_stb_delay_min  = read_int("UART_WB_STB_DELAY_MIN",      wb_stb_delay_min);
     wb_stb_delay_max  = read_int("UART_WB_STB_DELAY_MAX",      wb_stb_delay_max);
-    read_weights4("UART_WB_SEL_WEIGHTS", wb_sel_weights);
   endfunction
 
   function void check_knobs();
-    check(wb_sel_weights.sum() > 0,    "UART_WB_SEL_WEIGHTS no puede ser toda 0");
     check(wb_delay_tail_pct <= 100,    "UART_WB_DELAY_TAIL_PCT pasa de 100");
     check(wb_stb_delay_min <= wb_stb_delay_max, "UART_WB_STB_DELAY_MIN es mayor que UART_WB_STB_DELAY_MAX");
     check(wb_delay_max <= wb_delay_abs_max, "UART_WB_DELAY_MAX pasa del tope de la cola");
@@ -62,19 +59,6 @@ class config_wishB extends uvm_object;
     end
     knob_trace.push_back($sformatf("+%s = %0d (default)", name, def));
     return def;
-  endfunction
-
-  local function void read_weights4(string name, ref int unsigned w[4]);
-    uvm_cmdline_processor clp = uvm_cmdline_processor::get_inst();
-    string s;
-    if (clp.get_arg_value({"+", name, "="}, s)) begin
-      // Se exigen los 4 pesos: con menos, $sscanf dejaría valores por defecto sin avisar.
-      check($sscanf(s, "%d,%d,%d,%d", w[0], w[1], w[2], w[3]) == 4,
-            {name, " necesita 4 pesos separados por comas"});
-      knob_trace.push_back($sformatf("+%s = %p (plusarg)", name, w));
-    end
-    else
-      knob_trace.push_back($sformatf("+%s = %p (default)", name, w));
   endfunction
 
   local function void check(bit ok, string msg);

@@ -3,6 +3,9 @@ class config_mod extends uvm_object;
   `uvm_object_utils(config_mod)
 
   int unsigned modem_delay_max = 50;
+  int unsigned modem_delay_tail_pct = 2;
+  // Tope de la cola; no es plusarg, igual que wb_delay_abs_max
+  int unsigned modem_delay_abs_max = 1000;
   int unsigned modem_change_pct = 50;
   int unsigned mcr_loopback_pct = 20;
   int unsigned mcr_weights[4] = '{50, 50, 50, 50};
@@ -32,6 +35,16 @@ class config_mod extends uvm_object;
 
     log_knob("UART_MODEM_DELAY_MAX",
       $sformatf("%0d", modem_delay_max), found);
+
+    found = clp.get_arg_value(
+      "+UART_MODEM_DELAY_TAIL_PCT=", s) != 0;
+
+    if (found)
+      modem_delay_tail_pct = parse_unsigned(
+        s, "UART_MODEM_DELAY_TAIL_PCT");
+
+    log_knob("UART_MODEM_DELAY_TAIL_PCT",
+      $sformatf("%0d", modem_delay_tail_pct), found);
 
     found = clp.get_arg_value(
       "+UART_MODEM_CHANGE_PCT=", s) != 0;
@@ -111,6 +124,14 @@ class config_mod extends uvm_object;
     if (modem_change_pct > 100)
       `uvm_fatal("CFG_MOD",
         "UART_MODEM_CHANGE_PCT fuera de 0..100")
+
+    if (modem_delay_tail_pct > 100)
+      `uvm_fatal("CFG_MOD",
+        "UART_MODEM_DELAY_TAIL_PCT fuera de 0..100")
+
+    if (modem_delay_max > modem_delay_abs_max)
+      `uvm_fatal("CFG_MOD",
+        "UART_MODEM_DELAY_MAX pasa del tope de la cola")
 
     if (mcr_loopback_pct > 100)
       `uvm_fatal("CFG_MOD",

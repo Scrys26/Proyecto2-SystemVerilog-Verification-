@@ -40,12 +40,12 @@ package uart_tb_pkg;
 
   `include "int_monitor.sv"
 
+  `include "uart_env_cfg.sv"
   `include "uart_int_model.sv"
   `include "uart_msr_model.sv"
   `include "uart_modem_irq_cov.sv"
   `include "uart_modem_irq_sb.sv"
 
-  `include "uart_env_cfg.sv"
   `include "uart_virtual_sequencer.sv"
   `include "uart_env.sv"
   `include "uart_main_vseq.sv"

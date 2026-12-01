@@ -5,8 +5,6 @@ class mod_seq extends uvm_sequence #(mod_pin_event);
 
   int unsigned num_steps = 20;
 
-  localparam int unsigned LONG_DELAY_MAX = 1000;
-
   function new(string name = "mod_seq");
     super.new(name);
   endfunction
@@ -34,11 +32,11 @@ class mod_seq extends uvm_sequence #(mod_pin_event);
           next_pins[i] = ~next_pins[i];
       end
 
-      // 98 % de retardos cortos y 2 % de retardos largos.
-      if ((p_sequencer.cfg.modem_delay_max < LONG_DELAY_MAX) &&
-          ($urandom_range(99, 0) < 2)) begin
+      // Casi siempre retardos cortos; con UART_MODEM_DELAY_TAIL_PCT, largos.
+      if ((p_sequencer.cfg.modem_delay_max < p_sequencer.cfg.modem_delay_abs_max) &&
+          ($urandom_range(99, 0) < p_sequencer.cfg.modem_delay_tail_pct)) begin
         low_delay  = p_sequencer.cfg.modem_delay_max + 1;
-        high_delay = LONG_DELAY_MAX;
+        high_delay = p_sequencer.cfg.modem_delay_abs_max;
       end
       else begin
         low_delay  = 0;

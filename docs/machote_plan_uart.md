@@ -96,7 +96,7 @@ Una o más filas por cada característica de la sección 4.
 |V-RST-01|F-RST-01|Tras el reset los registros tienen sus valores iniciales y las FIFOs quedan vacías|RAL (uvm_reg_hw_reset_seq)|uvm_reg_hw_reset_seq|ninguno, siempre activo|
 |V-RST-02|F-RST-01|Reset asíncrono a mitad de tráfico: el UART vuelve a un estado limpio|Scoreboard, SVA y RAL|cg_reg_rst.cp_reset_state|+UART_RST_EN, +UART_RST_PCT|
 |V-WB-01|F-WB-01|Estabilidad de señales mientras cyc && stb sin ack, ack acotado y sin X|SVA|cg_traffic.cp_wb_sel × cp_addr|+UART_WB_DELAY_MAX, +UART_WB_STB_DELAY_MIN, +UART_WB_STB_DELAY_MAX|
-|V-WB-02|F-WB-01|Lectura y escritura correctas con cada valor legal de wb_sel_i|Scoreboard|cg_traffic.cp_wb_sel × cp_addr|+UART_WB_SEL_WEIGHTS|
+|V-WB-02|F-WB-01|Lectura y escritura correctas con cada valor legal de wb_sel_i|Scoreboard|cg_reg_rst.cp_sel × cp_addr|ninguno: con el RAL el carril sale de la dirección; +UART_REG_ACCESS_COUNT reparte los accesos|
 
 ```
 Overrun:
@@ -131,12 +131,11 @@ El contador de la fifo se conserva y se activa OE
 |baud_deviation|uart_ser_agent_cfg|Dentro y fuera de tolerancia (en %)|80 % dentro, 20 % fuera|SER_BAUD_DEV_MAX, SER_BAUD_OUT_PCT|
 |modem_delay, modem_signal|modem_agent_cfg|Ciclos entre cambios; CTS, DSR, RI, DCD|Retardo 98 % corto, 2 % cola; señal uniforme|MODEM_DELAY_MAX, MODEM_CHANGE_PCT|
 |polling_interval|uart_env_cfg|0 a 10000 ciclos|98 % en 0 a 100, 2 % cola|SW_POLL_MAX, SW_POLL_TAIL_PCT|
-|lsr_check_frequency|uart_env_cfg|0 a N consultas|Uniforme 0 a 4|SW_LSR_CHECK_MAX|
 |isr_latency|uart_env_cfg|0 a 100 tiempos de carácter|98 % en 0 a 8, 2 % cola|SW_SERVICE_DELAY_MAX, SW_SERVICE_TAIL_PCT|
 |rx_drain_count|uart_env_cfg|1 a 16 bytes por atención|Uniforme|SW_DRAIN_MAX|
 |service_ignore_pct|uart_env_cfg|0 a 100|5|SW_IGNORE_PCT|
 |reconfig_count, reconfig_target, reg_addr|uart_env_cfg|Conteo; cualquier registro; todas las direcciones con DLAB = 0 y 1|Conteo 0 a 4; destino y dirección uniformes|REG_ACCESS_COUNT, REG_DLAB_PCT|
-|wb_sel|wb_agent_cfg|Un solo byte activo (legal)|Uniforme entre los 4 bytes|WB_SEL_WEIGHTS|
+|wb_sel|ninguno (adaptador del RAL)|Un byte activo según la dirección; 4'b1111 en DEBUG1/DEBUG2|Lo fija la dirección del registro|ninguno|
 |reset aleatorio (momento)|uart_env_cfg|Cualquier ciclo del tráfico|Apagado|RST_EN, RST_PCT|
 
 ## 6.2 Argumento de completitud
@@ -234,17 +233,20 @@ drain time justificado
 
 |Plusarg|Tipo y rango|Valor por defecto|Componentes que lo usan|Objeto de configuración|Efecto|
 |---|---|---|---|---|---|
-|+UART_CFG_TXN_MIN|Entero ≥ 1|20|Secuencia virtual principal|uart_env_cfg|Mínimo de transacciones por corrida|
-|+UART_CFG_TXN_MAX|Entero ≥ TXN_MIN|200|Secuencia virtual principal|uart_env_cfg|Máximo de transacciones por corrida|
+|+UART_CFG_TXN_MIN|Entero ≥ 1|20|Secuencia virtual principal (hilo de módem)|uart_env_cfg|Mínimo de pasos de módem por corrida|
+|+UART_CFG_TXN_MAX|Entero ≥ TXN_MIN|200|Secuencia virtual principal (hilo de módem)|uart_env_cfg|Máximo de pasos de módem por corrida|
 |+UART_LCR_WLS_WEIGHTS|4 pesos (5, 6, 7, 8 bits)|1,1,1,1|Secuencia de configuración, scoreboard|uart_ser_agent_cfg|Pesos de la longitud de carácter|
 |+UART_LCR_STOP_WEIGHTS|2 pesos (1 y 2 bits de parada)|1,1|Secuencia de configuración, driver serie|uart_ser_agent_cfg|Pesos de los bits de parada|
 |+UART_LCR_PARITY_WEIGHTS|5 pesos (sin paridad, impar, par, stick 1, stick 0)|1,1,1,1,1|Secuencia de configuración, driver serie, scoreboard|uart_ser_agent_cfg|Pesos del tipo de paridad|
 |+UART_DL_ZERO_PCT|Entero 0 a 100|1|Secuencia de configuración, scoreboard|uart_ser_agent_cfg|% de corridas con DL = 0|
 |+UART_DL_MAX_FAST|Entero 1 a 65535|16|Secuencia de configuración|uart_ser_agent_cfg|Tope de la zona rápida de DL|
 |+UART_DL_MAX|Entero 1 a 65535|65535|Secuencia de configuración|uart_ser_agent_cfg|Tope absoluto de DL|
-|+UART_DL_TAIL_PCT|Entero 0 a 100|2|Secuencia de configuración|uart_ser_agent_cfg|% de corridas con DL en la cola|
+|+UART_DL_TAIL_PCT|Entero 0 a 100|2|Secuencia de configuración|uart_ser_agent_cfg|Perfil anterior de DL: % de corridas con DL en la cola. No se mezcla con los tres siguientes|
+|+UART_DL_MID_MAX|Entero, DL_MAX_FAST < x < DL_MAX|256|Secuencia de configuración|uart_ser_agent_cfg|Tope de la zona media de DL|
+|+UART_DL_MID_PERMILLE|Entero 0 a 1000|10|Secuencia de configuración|uart_ser_agent_cfg|Por mil de corridas con DL en la zona media|
+|+UART_DL_FAR_PERMILLE|Entero 0 a 1000|1|Secuencia de configuración|uart_ser_agent_cfg|Por mil de corridas con DL en la zona lejana (hasta DL_MAX)|
 |+UART_FCR_TL_WEIGHTS|4 pesos (1, 4, 8, 14 bytes)|1,1,1,1|Secuencia de configuración, modelo de interrupciones|uart_ser_agent_cfg|Pesos del nivel de disparo|
-|+UART_FCR_CLEAR_PCT|Entero 0 a 100|10|Secuencia de reconfiguración|uart_ser_agent_cfg|% de escrituras a FCR que limpian las FIFOs|
+|+UART_FCR_CLEAR_PCT|Entero 0 a 100|10|Hilo de reconfiguración|uart_ser_agent_cfg|% de accesos del hilo de reconfiguración que además limpian una o las dos FIFOs por FCR|
 |+UART_IER_WEIGHTS|4 enteros 0 a 100 (bits 0 a 3)|50,50,50,50|Secuencia de configuración, modelo de interrupciones|modem_agent_cfg|Probabilidad de que cada bit de IER sea 1|
 |+UART_MCR_LOOPBACK_PCT|Entero 0 a 100|20|Secuencia de configuración, scoreboard|modem_agent_cfg|% de corridas en loopback|
 |+UART_MCR_WEIGHTS|4 enteros 0 a 100 (DTR, RTS, OUT1, OUT2)|50,50,50,50|Secuencia de configuración, scoreboard|modem_agent_cfg|Probabilidad de que cada bit del MCR sea 1|
@@ -256,7 +258,6 @@ drain time justificado
 |+UART_WB_DELAY_TAIL_PCT|Entero 0 a 100|2|Driver Wishbone|wb_agent_cfg|% de retardos largos (hasta 1000)|
 |+UART_WB_STB_DELAY_MIN|Entero ≥ 0 (ciclos), ≤ WB_STB_DELAY_MAX|1|Driver Wishbone|wb_agent_cfg|Mínimo de ciclos con cyc = 1 y stb = 0 antes de activar stb. Con 0 se permiten transferencias seguidas con stb sostenido, donde el DUT da ack sin ejecutar el acceso|
 |+UART_WB_STB_DELAY_MAX|Entero ≥ 0 (ciclos)|3|Driver Wishbone|wb_agent_cfg|Máximo de ciclos con cyc = 1 y stb = 0 antes de activar stb (espera del maestro, enunciado 5.1)|
-|+UART_WB_SEL_WEIGHTS|4 pesos (un byte activo, bytes 0 a 3)|1,1,1,1|Driver Wishbone, scoreboard|wb_agent_cfg|Pesos de wb_sel_i legal|
 |+UART_SER_PAYLOAD_MAX|Entero ≥ 1|32|Secuencia RX|uart_ser_agent_cfg|Tope de la zona rápida de tramas RX|
 |+UART_SER_PAYLOAD_TAIL_PCT|Entero 0 a 100|2|Secuencia RX|uart_ser_agent_cfg|% de ráfagas RX largas (hasta 256)|
 |+UART_SER_DELAY_MAX|Entero ≥ 0 (tiempos de bit)|20|Driver serie|uart_ser_agent_cfg|Tope de la zona rápida de separación entre tramas|
@@ -268,38 +269,53 @@ drain time justificado
 |+UART_SER_BAUD_DEV_MAX|Entero 0 a 100 (%)|10|Driver serie|uart_ser_agent_cfg|Desviación máxima de baudrate que genera el driver|
 |+UART_SER_BAUD_OUT_PCT|Entero 0 a 100|20|Driver serie, scoreboard|uart_ser_agent_cfg|% de tramas con desviación fuera de tolerancia|
 |+UART_MODEM_DELAY_MAX|Entero ≥ 0 (ciclos)|50|Driver de módem|modem_agent_cfg|Tope de la zona rápida entre cambios de módem|
+|+UART_MODEM_DELAY_TAIL_PCT|Entero 0 a 100|2|Secuencia de módem|modem_agent_cfg|% de retardos largos entre cambios (hasta 1000)|
 |+UART_MODEM_CHANGE_PCT|Entero 0 a 100|50|Driver de módem|modem_agent_cfg|Probabilidad de cambio de cada entrada en cada paso|
 |+UART_SW_POLL_MAX|Entero ≥ 0 (ciclos)|100|Hilo de servicio|uart_env_cfg|Tope de la zona rápida del intervalo de polling|
 |+UART_SW_POLL_TAIL_PCT|Entero 0 a 100|2|Hilo de servicio|uart_env_cfg|% de intervalos largos (hasta 10000)|
-|+UART_SW_LSR_CHECK_MAX|Entero ≥ 0|4|Hilo de servicio|uart_env_cfg|Máximo de lecturas de LSR antes de leer IIR|
 |+UART_SW_SERVICE_DELAY_MAX|Entero ≥ 0 (tiempos de carácter)|8|Hilo de servicio|uart_env_cfg|Tope de la zona rápida de la latencia de atención|
 |+UART_SW_SERVICE_TAIL_PCT|Entero 0 a 100|2|Hilo de servicio|uart_env_cfg|% de latencias largas (hasta 100)|
 |+UART_SW_DRAIN_MAX|Entero 1 a 16|16|Hilo de servicio|uart_env_cfg|Máximo de bytes leídos de RBR por atención|
 |+UART_SW_IGNORE_PCT|Entero 0 a 100|5|Hilo de servicio|uart_env_cfg|% de interrupciones que el software ignora|
-|+UART_REG_ACCESS_COUNT|Entero ≥ 0|4|Hilo de reconfiguración|uart_env_cfg|Máximo de accesos o reconfiguraciones por corrida|
+|+UART_REG_ACCESS_COUNT|Entero ≥ 0|4|Hilo de reconfiguración|uart_env_cfg|Accesos a registros durante el tráfico (lecturas de cualquier registro, SCR, DLL/DLM)|
 |+UART_REG_DLAB_PCT|Entero 0 a 100|20|Hilo de reconfiguración|uart_env_cfg|% de accesos hechos con DLAB = 1|
-|+UART_REG_BITBASH_EN|0 o 1|0|Secuencia de configuración, RAL|uart_env_cfg|Corre uvm_reg_bit_bash_seq|
-|+UART_REG_ACCESS_EN|0 o 1|0|Secuencia de configuración, RAL|uart_env_cfg|Corre uvm_reg_access_seq|
-|+UART_RST_EN|0 o 1|0|Hilo de reset, scoreboard|uart_env_cfg|Habilita el reset aleatorio a mitad de tráfico|
-|+UART_RST_PCT|Entero 0 a 100|10|Hilo de reset|uart_env_cfg|Probabilidad de reset aleatorio por corrida (solo con RST_EN=1)|
+|+UART_REG_BITBASH_EN|0 o 1|0|Secuencia de configuración, RAL|uart_env_cfg|Corre uvm_reg_bit_bash_seq sobre IER, SCR, DLL y DLM antes del tráfico|
+|+UART_REG_ACCESS_EN|0 o 1|0|Secuencia de configuración, RAL|uart_env_cfg|Corre uvm_reg_access_seq (puerta delantera contra trasera) sobre IER y SCR|
+|+UART_RST_EN|0 o 1|0|Fase de reset de la secuencia principal, scoreboards|uart_env_cfg|Habilita el reset a mitad de trama (en loopback, después del tráfico principal)|
+|+UART_RST_PCT|Entero 0 a 100|10|Fase de reset|uart_env_cfg|Probabilidad de que la corrida haga el reset (solo con RST_EN=1)|
+|+UART_INT_PRED_CONT_EN|0 o 1|0|Scoreboard de interrupciones|uart_env_cfg|Predictor continuo de RX, THRE y RLS (experimental)|
+|+UART_INT_RECOVER_PREV_EN|0 o 1|0|Scoreboard de interrupciones|uart_env_cfg|Recupera comparaciones de IIR inactivo y estable. Requiere INT_PRED_CONT_EN=1|
 
 # 8. Casos de esquina planificados
+
+Cada caso es `uart_base_test` con un archivo de `tests/`. Se corren con `make casos SEEDS=<n>` o uno solo con `make run TEST=uart_base_test CASE=<nombre> SEED=<s>`.
 
 |ID|Escenario|Archivo. args|Plusargs|Bins objetivo|Semillas|
 |---|---|---|---|---|---|
 |CE-01|Solo 5 bits con 2 bits de parada (1.5)|lcr_5bit_stop15.args|+UART_LCR_WLS_WEIGHTS=1,0,0,0 +UART_LCR_STOP_WEIGHTS=0,1|cg_line_cfg.cp_wls[5] × cp_stop[2]|10|
-|CE-02|DL = 0 siempre: no hay TX ni RX|dl_zero.args|+UART_DL_ZERO_PCT=100|cg_div.cp_dl[0]|10|
-|CE-03|Overrun de RX con nivel de disparo 14|rx_overrun_tl14.args|+UART_FCR_TL_WEIGHTS=0,0,0,1 +UART_SW_SERVICE_TAIL_PCT=100 +UART_SW_SERVICE_DELAY_MAX=100|cg_err.cp_oe × cp_tl[14]|20|
-|CE-04|Timeout: pocos caracteres y servicio lento|int_timeout_tl14.args|+UART_FCR_TL_WEIGHTS=0,0,0,1 +UART_SER_PAYLOAD_MAX=3 +UART_SER_PAYLOAD_TAIL_PCT=0 +UART_SW_SERVICE_TAIL_PCT=100|cg_int.cp_iir_id[TIMEOUT]|20|
-|CE-05|Cambios de módem muy frecuentes|modem_change_100.args|+UART_MODEM_CHANGE_PCT=100|cg_modem.cp_delta × cp_signal|10|
+|CE-02|DL = 0 siempre: no hay TX ni RX|dl_zero.args|+UART_DL_ZERO_PCT=100 +UART_DL_MID_PERMILLE=0 +UART_DL_FAR_PERMILLE=0|cg_div.cp_dl[0]|10|
+|CE-03|Overrun de RX con nivel de disparo 14 y servicio lento por interrupción|rx_overrun_tl14.args|+UART_FCR_TL_WEIGHTS=0,0,0,1 +UART_SW_MODE_WEIGHTS=0,1,0 +UART_IER_WEIGHTS=100,0,0,0 +UART_MCR_LOOPBACK_PCT=0 +UART_SW_SERVICE_DELAY_MAX=100 +UART_SER_PAYLOAD_MAX=40 +UART_SER_DELAY_MAX=0|cg_err.cp_oe × cp_tl[14]|20|
+|CE-04|Timeout: pocos caracteres y servicio lento|int_timeout_tl14.args|+UART_FCR_TL_WEIGHTS=0,0,0,1 +UART_SW_MODE_WEIGHTS=0,1,0 +UART_IER_WEIGHTS=100,0,0,0 +UART_MCR_LOOPBACK_PCT=0 +UART_SER_PAYLOAD_MAX=3 +UART_SER_PAYLOAD_TAIL_PCT=0 +UART_SW_SERVICE_TAIL_PCT=100|cg_int.cp_iir_id[TIMEOUT]|20|
+|CE-05|Cambios de módem muy frecuentes con MSI habilitada|modem_change_100.args|+UART_MODEM_CHANGE_PCT=100 +UART_IER_WEIGHTS=0,0,0,100 +UART_MCR_LOOPBACK_PCT=0 +UART_CFG_TXN_MIN=100 +UART_CFG_TXN_MAX=200|cg_modem.cp_delta × cp_signal|10|
 |CE-06|Loopback siempre activo|loopback_on.args|+UART_MCR_LOOPBACK_PCT=100|cg_modem.cp_lb_en × cp_mcr_out|10|
-|CE-07|Reset a mitad de tráfico|rst_mid_traffic.args|+UART_RST_EN=1 +UART_RST_PCT=100|cg_reg_rst.cp_reset_state (reposo, TX, RX)|20|
-|CE-08|Retardos largos entre transacciones Wishbone|wb_delay_long.args|+UART_WB_DELAY_TAIL_PCT=100|cg_traffic.cp_addr; A-WB-01 a A-WB-03 (cover)|10|
+|CE-07|Reset a mitad de trama|rst_mid_traffic.args|+UART_RST_EN=1 +UART_RST_PCT=100|FSM de TX y RX; uvm_reg_hw_reset_seq después del reset|20|
+|CE-08|Retardos largos entre transacciones Wishbone|wb_delay_long.args|+UART_WB_DELAY_TAIL_PCT=100|cg_reg_rst.cp_addr; A-WB-01 a A-WB-03 (cover)|10|
 |CE-09|Paridad stick 1 fija|parity_stick1.args|+UART_LCR_PARITY_WEIGHTS=0,0,0,1,0|cg_line_cfg.cp_parity[STICK1] × cp_wls|10|
-|CE-10|Break de transmisión frecuente|tx_break_100.args|+UART_TX_BREAK_PCT=100|cg_line_cfg.cp_tx_break|10|
-|CE-11|DL = 1 (el más rápido)|dl_fastest.args|+UART_DL_MAX_FAST=1 +UART_DL_ZERO_PCT=0|cg_div.cp_dl (zona rápida)|10|
-|CE-12|Explorar la cola de DL|dl_tail.args|+UART_DL_TAIL_PCT=100|cg_div.cp_dl (cola)|10|
-|CE-13|Transferencias Wishbone seguidas con stb sostenido (error del DUT, AMB-05)|wb_stb_held.args|+UART_WB_DELAY_MAX=0 +UART_WB_DELAY_TAIL_PCT=0 +UART_WB_STB_DELAY_MIN=0 +UART_WB_STB_DELAY_MAX=0|A-WB-01 y A-WB-02 (cover); scoreboard: lecturas con dato anterior y escrituras perdidas|10|
+|CE-10|Break de transmisión en todas las corridas|tx_break_100.args|+UART_TX_BREAK_PCT=100|cg_tx_break|10|
+|CE-11|DL = 1 (el más rápido)|dl_fastest.args|+UART_DL_MAX_FAST=1 +UART_DL_ZERO_PCT=0 +UART_DL_MID_PERMILLE=0 +UART_DL_FAR_PERMILLE=0|cg_div.cp_dl (zona rápida)|10|
+|CE-12a|DL en la zona media (17 a 256), ráfagas cortas|dl_mid.args|+UART_DL_ZERO_PCT=0 +UART_DL_MID_PERMILLE=1000 +UART_DL_FAR_PERMILLE=0 +UART_TX_PAYLOAD_MAX=4 +UART_TX_PAYLOAD_TAIL_PCT=0 +UART_SER_PAYLOAD_MAX=4 +UART_SER_PAYLOAD_TAIL_PCT=0|cg_div.cp_dl (media)|10|
+|CE-12b|DL en la zona lejana (257 a 65535), un carácter y polling|dl_far.args|+UART_DL_ZERO_PCT=0 +UART_DL_MID_PERMILLE=0 +UART_DL_FAR_PERMILLE=1000 +UART_TX_PAYLOAD_MAX=1 +UART_TX_PAYLOAD_TAIL_PCT=0 +UART_SER_PAYLOAD_MAX=1 +UART_SER_PAYLOAD_TAIL_PCT=0 +UART_SW_MODE_WEIGHTS=1,0,0 +UART_SW_SERVICE_DELAY_MAX=0 +UART_SW_SERVICE_TAIL_PCT=0|cg_div.cp_dl (cola)|3|
+|CE-13|Transferencias Wishbone seguidas con stb sostenido (error del DUT, AMB-05)|bug_wb_stb_held.args|+UART_WB_DELAY_MAX=0 +UART_WB_DELAY_TAIL_PCT=0 +UART_WB_STB_DELAY_MIN=0 +UART_WB_STB_DELAY_MAX=0|A-WB-01 y A-WB-02 (cover); se esperan UVM_ERROR del scoreboard (lecturas con dato anterior y escrituras perdidas)|10|
+|CE-14|Solo THRE habilitada, servicio por interrupción|int_thre_only.args|+UART_IER_WEIGHTS=0,100,0,0 +UART_SW_MODE_WEIGHTS=0,1,0 +UART_MCR_LOOPBACK_PCT=0 +UART_TX_BREAK_PCT=0|cg_int.cp_iir_id[THRE] × cp_ier|10|
+|CE-15|Solo RLS habilitada con muchos errores de recepción|int_rls_errors.args|+UART_IER_WEIGHTS=0,0,100,0 +UART_SW_MODE_WEIGHTS=0,1,0 +UART_MCR_LOOPBACK_PCT=0 +UART_LCR_PARITY_WEIGHTS=0,1,1,1,1 +UART_SER_PARITY_ERR_PCT=30 +UART_SER_FRAME_ERR_PCT=30 +UART_SER_BREAK_PCT=20|cg_int.cp_iir_id[LINEA]; cg_err.cp_pe, cp_fe, cp_bi|10|
+|CE-16|Las cuatro fuentes habilitadas a la vez (prioridad de IIR)|int_all_prio.args|+UART_IER_WEIGHTS=100,100,100,100 +UART_SW_MODE_WEIGHTS=0,1,0 +UART_MCR_LOOPBACK_PCT=0 +UART_SER_PARITY_ERR_PCT=20 +UART_SER_FRAME_ERR_PCT=20 +UART_MODEM_CHANGE_PCT=80 +UART_SW_SERVICE_DELAY_MAX=20|cg_int.cp_iir_id × cp_ier[15]|20|
+|CE-17|Solo polling, sin interrupciones|poll_only.args|+UART_SW_MODE_WEIGHTS=1,0,0 +UART_IER_WEIGHTS=0,0,0,0|cg_int.cp_mode[POLLING], cp_int_o × cp_ier[0]|10|
+|CE-18|Limpieza de FIFOs por FCR durante el tráfico|fifo_clear.args|+UART_FCR_CLEAR_PCT=100 +UART_REG_ACCESS_COUNT=20|cg_fifo.cp_clear_rx, cp_clear_tx|10|
+|CE-19|Secuencias integradas del RAL|reg_builtin.args|+UART_REG_ACCESS_EN=1 +UART_REG_BITBASH_EN=1|V-REG-03|5|
+|CE-20|Muchos accesos a registros, la mitad con DLAB = 1|reg_dlab.args|+UART_REG_ACCESS_COUNT=40 +UART_REG_DLAB_PCT=50|cg_reg_rst.cp_addr × cp_dlab|10|
+|CE-21|Ráfagas TX largas (FIFO TX llena)|tx_fifo_full.args|+UART_TX_PAYLOAD_TAIL_PCT=100|cg_traffic.cp_burst_len × cp_burst_level[full]|10|
+|CE-22|Ruido en RX: glitches y baudios fuera de tolerancia|rx_noise.args|+UART_SER_GLITCH_PCT=50 +UART_SER_BAUD_OUT_PCT=50|cg_traffic.cp_baud_dev[OUT]; cg_err.cp_fe|10|
+|CE-23|Retardos largos entre cambios de módem|modem_delay_long.args|+UART_MODEM_DELAY_TAIL_PCT=100|cg_modem.cp_msr_state|5|
 
 # 9. Arquitectura del ambiente
 
