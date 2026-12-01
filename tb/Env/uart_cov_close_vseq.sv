@@ -120,24 +120,36 @@ class uart_cov_close_vseq extends uart_main_vseq;
     `uvm_warning("COV_CLOSE", "La FIFO RX no se vació en 40 lecturas")
   endtask
 
-  // Manda n bytes en loopback y los va leyendo mientras llegan (pop y push pueden caer juntos)
-  task stream(int unsigned n);
+  // Espera a que el transmisor quede vacío (LSR.TEMT) leyendo LSR, y saca lo que vaya llegando.
+  // Así nunca se apaga el loopback con una trama a medias. Se lee RBR apenas DR=1,
+  // a veces justo cuando entra otro carácter (pop y push en el mismo ciclo).
+  // Ojo: DR baja un par de ciclos después de leer RBR, así que la lectura siguiente
+  // puede encontrar la FIFO vacía; el modelo lo cuenta y no lo marca como error.
+  task wait_tx_idle();
+    bit [7:0] lsr;
     bit [7:0] v;
-    int unsigned got = 0;
     int unsigned polls = 0;
 
+    do begin
+      byte_rd(5, lsr);
+      if (lsr[0])
+        byte_rd(0, v);
+      polls++;
+    end while (!lsr[6] && polls < 4000);
+
+    if (polls >= 4000)
+      `uvm_warning("COV_CLOSE", "El transmisor no quedó vacío")
+
+    // El último carácter entra a la FIFO RX a mitad de su bit de parada
+    wait_cycles(frame_cycles() / 4);
+    drain();
+  endtask
+
+  // Manda n bytes en loopback y los va leyendo mientras llegan
+  task stream(int unsigned n);
     for (int i = 0; i < n; i++)
       byte_wr(0, 8'($urandom));
-
-    while (got < n && polls < n * frame_cycles()) begin
-      byte_rd(5, v);
-      polls += 8;
-      if (v[0]) begin
-        byte_rd(0, v);
-        got++;
-      end
-    end
-    drain();
+    wait_tx_idle();
   endtask
 
   // ---------------------------------------------------------------- pasos

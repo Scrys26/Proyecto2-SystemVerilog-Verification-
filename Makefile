@@ -31,7 +31,7 @@ COV_TYPES := line+cond+fsm+branch+tgl
 VCS_OPTS := -full64 -sverilog -ntb_opts uvm-1.2 \
             -timescale=1ns/1ps \
             -debug_access+all -kdb \
-            -cm $(COV_TYPES) -cm_hier cov_hier.cfg \
+            -cm $(COV_TYPES) -cm_hier cov_hier.cfg -cm_noconst \
             $(DEFINES) \
             -f tb/filelist.f \
             -top tb_top \
@@ -53,9 +53,13 @@ comp: cov_hier.cfg
 run:
 	./simv $(SIMV_OPTS)
 
-# Solo el DUT cuenta para la cobertura de código.
+# Solo el DUT cuenta para la cobertura de código. Las aserciones van con bind dentro de uart_top,
+# así que se sacan aparte: son del ambiente, no del diseño.
 cov_hier.cfg:
 	echo "+tree tb_top.dut" > $@
+	echo "-tree tb_top.dut.u_uart_sva" >> $@
+	echo "-tree tb_top.dut.u_uart_serie_sva" >> $@
+	echo "-tree tb_top.dut.u_uart_modem_sva" >> $@
 
 cov:
 	urg -full64 -dir simv.vdb -dbname merged -report cov_report -format both

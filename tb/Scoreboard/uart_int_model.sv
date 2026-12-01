@@ -7,6 +7,9 @@ class uart_int_model extends uvm_object;
   // IER[1] = THRE
   // IER[0] = RX Data Available / Timeout
   local bit [3:0] ier;
+  // IER escrito en este ciclo: el RTL lo registra en el flanco, así que las
+  // fuentes y los pendientes de este ciclo todavía usan el valor anterior.
+  local bit [3:0] ier_next;
 
   // Fuentes esperadas provenientes de otros modelos.
   local bit [7:0]    lsr_expected;
@@ -41,6 +44,7 @@ class uart_int_model extends uvm_object;
   function void reset_model();
 
     ier                 = 4'b0000;
+    ier_next            = 4'b0000;
     lsr_expected        = 8'h60;
     rx_count_expected   = 0;
     rx_trigger_expected = 14;
@@ -65,7 +69,7 @@ class uart_int_model extends uvm_object;
   endfunction
 
   function void set_ier(input bit [3:0] value);
-    ier = value;
+    ier_next = value;
   endfunction
 
   function void update_sources(
@@ -240,6 +244,9 @@ class uart_int_model extends uvm_object;
 
     iir_registered = next_iir;
     irq_registered = next_irq;
+
+    // El IER nuevo vale desde el siguiente ciclo (uart_regs.v: ier es un registro)
+    ier = ier_next;
 
   endfunction
 
