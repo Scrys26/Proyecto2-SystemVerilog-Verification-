@@ -24,6 +24,10 @@ class uart_env_cfg extends uvm_object;
 
   int unsigned rst_en = 0;
   int unsigned rst_pct = 10;
+  // Cuántos resets hace la fase de reset y qué porcentaje cae justo al escribir THR con DL=1
+  // (estado s_pop_byte del transmisor, que dura un ciclo)
+  int unsigned rst_count = 1;
+  int unsigned rst_pop_pct = 0;
 
   // Modos del scoreboard de interrupciones (Randy): predictor continuo de RX/THRE/RLS
   // y recuperación de IIR inactivo. Apagados por defecto.
@@ -82,6 +86,8 @@ class uart_env_cfg extends uvm_object;
 
     read_int("UART_RST_EN", rst_en);
     read_int("UART_RST_PCT", rst_pct);
+    read_int("UART_RST_COUNT", rst_count);
+    read_int("UART_RST_POP_PCT", rst_pop_pct);
 
     read_int("UART_INT_PRED_CONT_EN", int_pred_cont_en);
     read_int("UART_INT_RECOVER_PREV_EN", int_recover_prev_en);
@@ -145,7 +151,8 @@ class uart_env_cfg extends uvm_object;
         sw_service_tail_pct > 100 ||
         sw_ignore_pct > 100 ||
         reg_dlab_pct > 100 ||
-        rst_pct > 100)
+        rst_pct > 100 ||
+        rst_pop_pct > 100)
       `uvm_fatal("ENV_CFG", "Porcentaje fuera de 0..100")
 
     if (sw_poll_max > 10000 ||

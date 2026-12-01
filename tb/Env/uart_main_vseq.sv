@@ -438,16 +438,28 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     uvm_resource_db#(bit)::set({"REG::", ral.regs.DEBUG1.get_full_name()},
                                "NO_REG_HW_RESET_TEST", 1, this);
 
-    configure_uart(1);
+    repeat (cfg.rst_count) begin
+      configure_uart(1);
 
-    frame   = 16 * cfg.ser_cfg.dl * 12;
-    n_bytes = $urandom_range(cfg.ser_cfg.tx_payload_max, 0);   // 0 = reset en reposo
-    repeat (n_bytes)
-      write_reg(ral.regs.THR, $urandom_range(255, 0));
-    wait_cycles($urandom_range(n_bytes * frame, 0));
+      if (chance(cfg.rst_pop_pct)) begin
+        // Con DL=1 el transmisor pasa por s_pop_byte un ciclo después de escribir THR;
+        // el reset cae entre 0 y 3 ciclos después para atrapar ese estado (+UART_RST_POP_PCT)
+        set_divisor(1);
+        write_reg(ral.regs.THR, $urandom_range(255, 0));
+        wait_cycles($urandom_range(3, 0));
+        pulse_reset(0);
+      end
+      else begin
+        frame   = 16 * cfg.ser_cfg.dl * 12;
+        n_bytes = $urandom_range(cfg.ser_cfg.tx_payload_max, 0);   // 0 = reset en reposo
+        repeat (n_bytes)
+          write_reg(ral.regs.THR, $urandom_range(255, 0));
+        wait_cycles($urandom_range(n_bytes * frame, 0));
+        pulse_reset();
+      end
 
-    pulse_reset();
-    hw_reset_check();
+      hw_reset_check();
+    end
 
     // Después del reset el UART tiene que seguir funcionando
     configure_uart(1);
@@ -460,8 +472,9 @@ class uart_main_vseq extends uvm_sequence #(uvm_sequence_item);
     write_reg(ral.regs.MCR, mcr);
   endtask
 
-  task pulse_reset();
-    @(wb_vif.monitor_cb);
+  task pulse_reset(bit sync = 1);
+    if (sync)
+      @(wb_vif.monitor_cb);
     wb_vif.rst = 1'b1;
     ral.reset_model();
     wait_cycles($urandom_range(4, 1));

@@ -145,7 +145,9 @@ class uart_base_test extends uvm_test;
         "UART_REG_BITBASH_EN",
         "UART_REG_ACCESS_EN",
         "UART_RST_EN",
-        "UART_RST_PCT": ;
+        "UART_RST_PCT",
+        "UART_RST_COUNT",
+        "UART_RST_POP_PCT": ;
 
         default: known = 0;
       endcase
